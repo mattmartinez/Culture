@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +45,18 @@ type kubeConfigView struct {
 	} `json:"contexts"`
 }
 
+type kubeEventList struct {
+	Items []struct {
+		Type           string `json:"type"`
+		Reason         string `json:"reason"`
+		Message        string `json:"message"`
+		Count          int    `json:"count"`
+		LastTimestamp  string `json:"lastTimestamp"`
+		EventTime      string `json:"eventTime"`
+		FirstTimestamp string `json:"firstTimestamp"`
+	} `json:"items"`
+}
+
 // ListContexts discovers configured kubeconfig contexts.
 func (c *Client) ListContexts(ctx context.Context) ([]model.ContextInfo, error) {
 	out, err := c.run(ctx, "", "config", "view", "-o", "json")
@@ -75,7 +89,7 @@ func (c *Client) ListContexts(ctx context.Context) ([]model.ContextInfo, error) 
 	return contexts, nil
 }
 
-// FetchSnapshot loads nodes, pods, and optional metrics for one context in parallel.
+// FetchSnapshot loads nodes, pods, optional metrics, and topology objects for one context in parallel.
 func (c *Client) FetchSnapshot(ctx context.Context, contextID string) (*model.ClusterSnapshot, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -86,11 +100,12 @@ func (c *Client) FetchSnapshot(ctx context.Context, contextID string) (*model.Cl
 		podsRaw        []byte
 		nodeMetricsRaw []byte
 		podMetricsRaw  []byte
+		extras         SnapshotExtras
 		nodesErr       error
 		podsErr        error
 	)
 
-	wg.Add(4)
+	wg.Add(8)
 	go func() {
 		defer wg.Done()
 		nodesRaw, nodesErr = c.run(ctx, contextID, "get", "nodes", "-o", "json")
@@ -111,6 +126,30 @@ func (c *Client) FetchSnapshot(ctx context.Context, contextID string) (*model.Cl
 			podMetricsRaw = raw
 		}
 	}()
+	go func() {
+		defer wg.Done()
+		if raw, err := c.run(ctx, contextID, "get", "services", "-A", "-o", "json"); err == nil {
+			extras.ServicesRaw = raw
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if raw, err := c.run(ctx, contextID, "get", "ingresses.networking.k8s.io", "-A", "-o", "json"); err == nil {
+			extras.IngressesRaw = raw
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if raw, err := c.run(ctx, contextID, "get", "pvc", "-A", "-o", "json"); err == nil {
+			extras.PVCsRaw = raw
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if raw, err := c.run(ctx, contextID, "get", "certificates.cert-manager.io", "-A", "-o", "json"); err == nil {
+			extras.CertificatesRaw = raw
+		}
+	}()
 	wg.Wait()
 
 	if nodesErr != nil {
@@ -127,7 +166,88 @@ func (c *Client) FetchSnapshot(ctx context.Context, contextID string) (*model.Cl
 		clusterName = contextID
 	}
 
-	return BuildSnapshot(contextID, clusterName, nodesRaw, podsRaw, nodeMetricsRaw, podMetricsRaw)
+	return BuildSnapshotWithExtras(contextID, clusterName, nodesRaw, podsRaw, nodeMetricsRaw, podMetricsRaw, extras)
+}
+
+// FetchEvents returns recent Kubernetes events for a specific pod or node.
+func (c *Client) FetchEvents(ctx context.Context, contextID, namespace, kind, name string) ([]model.EventInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	selector := fmt.Sprintf("involvedObject.name=%s", name)
+	if kind != "" {
+		selector += fmt.Sprintf(",involvedObject.kind=%s", kind)
+	}
+	args := []string{"get", "events", "--field-selector", selector, "-o", "json"}
+	if namespace != "" && kind != "Node" {
+		args = append([]string{"-n", namespace}, args...)
+	} else {
+		args = append(args, "-A")
+	}
+
+	raw, err := c.run(ctx, contextID, args...)
+	if err != nil {
+		return nil, err
+	}
+
+	var list kubeEventList
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, fmt.Errorf("parse events json: %w", err)
+	}
+
+	now := time.Now().UTC()
+	events := make([]model.EventInfo, 0, len(list.Items))
+	for _, ev := range list.Items {
+		ts := ev.LastTimestamp
+		if ts == "" {
+			ts = ev.EventTime
+		}
+		if ts == "" {
+			ts = ev.FirstTimestamp
+		}
+		count := ev.Count
+		if count <= 0 {
+			count = 1
+		}
+		events = append(events, model.EventInfo{
+			Type:    ev.Type,
+			Reason:  ev.Reason,
+			Message: ev.Message,
+			Count:   count,
+			AgeSec:  parseAgeSec(ts, now),
+		})
+	}
+	sort.SliceStable(events, func(i, j int) bool {
+		return events[i].AgeSec < events[j].AgeSec
+	})
+	if len(events) > 25 {
+		events = events[:25]
+	}
+	return events, nil
+}
+
+// FetchLogs returns the last tailLines of logs for one pod container.
+func (c *Client) FetchLogs(ctx context.Context, contextID, namespace, pod, container string, tailLines int) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	if tailLines <= 0 || tailLines > 200 {
+		tailLines = 60
+	}
+	args := []string{"logs", "-n", namespace, pod, "--tail", strconv.Itoa(tailLines)}
+	if container != "" {
+		args = append(args, "-c", container)
+	}
+
+	raw, err := c.run(ctx, contextID, args...)
+	if err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimRight(string(raw), "\n")
+	if trimmed == "" {
+		return []string{}, nil
+	}
+	return strings.Split(trimmed, "\n"), nil
 }
 
 // WatchChanges streams pod and node watch events and calls onChange whenever the cluster mutates.
@@ -218,11 +338,9 @@ func (c *Client) buildArgs(contextID string, extra ...string) []string {
 }
 
 func shortContextLabel(name string) string {
-	// Trim ARN-style EKS context names (arn:aws:eks:region:acct:cluster/prod) to cluster tail.
 	if idx := strings.LastIndex(name, "/"); idx >= 0 && idx+1 < len(name) {
 		name = name[idx+1:]
 	}
-	// Trim GKE context names (gke_project_zone_cluster) to the final segment.
 	if strings.HasPrefix(name, "gke_") {
 		parts := strings.Split(name, "_")
 		if len(parts) >= 4 {

@@ -17,9 +17,10 @@ type kubeNodeList struct {
 
 type kubeNode struct {
 	Metadata struct {
-		Name   string            `json:"name"`
-		UID    string            `json:"uid"`
-		Labels map[string]string `json:"labels"`
+		Name              string            `json:"name"`
+		UID               string            `json:"uid"`
+		CreationTimestamp string            `json:"creationTimestamp"`
+		Labels            map[string]string `json:"labels"`
 	} `json:"metadata"`
 	Spec struct {
 		Unschedulable bool `json:"unschedulable"`
@@ -44,17 +45,71 @@ type kubePodList struct {
 
 type kubePod struct {
 	Metadata struct {
-		Name              string `json:"name"`
-		Namespace         string `json:"namespace"`
-		UID               string `json:"uid"`
-		DeletionTimestamp string `json:"deletionTimestamp"`
+		Name              string            `json:"name"`
+		Namespace         string            `json:"namespace"`
+		UID               string            `json:"uid"`
+		CreationTimestamp string            `json:"creationTimestamp"`
+		DeletionTimestamp string            `json:"deletionTimestamp"`
+		Labels            map[string]string `json:"labels"`
+		OwnerReferences   []struct {
+			Kind string `json:"kind"`
+			Name string `json:"name"`
+		} `json:"ownerReferences"`
 	} `json:"metadata"`
 	Spec struct {
-		NodeName string `json:"nodeName"`
+		NodeName       string `json:"nodeName"`
+		InitContainers []struct {
+			Name          string `json:"name"`
+			Image         string `json:"image"`
+			RestartPolicy string `json:"restartPolicy"`
+			Ports         []struct {
+				ContainerPort int `json:"containerPort"`
+			} `json:"ports"`
+			Env []struct {
+				Name  string `json:"name"`
+				Value string `json:"value"`
+			} `json:"env"`
+			Resources struct {
+				Requests map[string]string `json:"requests"`
+				Limits   map[string]string `json:"limits"`
+			} `json:"resources"`
+		} `json:"initContainers"`
+		Containers []struct {
+			Name  string `json:"name"`
+			Image string `json:"image"`
+			Ports []struct {
+				ContainerPort int `json:"containerPort"`
+			} `json:"ports"`
+			Env []struct {
+				Name  string `json:"name"`
+				Value string `json:"value"`
+			} `json:"env"`
+			Resources struct {
+				Requests map[string]string `json:"requests"`
+				Limits   map[string]string `json:"limits"`
+			} `json:"resources"`
+		} `json:"containers"`
+		Volumes []struct {
+			Name                  string `json:"name"`
+			PersistentVolumeClaim *struct {
+				ClaimName string `json:"claimName"`
+			} `json:"persistentVolumeClaim,omitempty"`
+			ConfigMap *struct {
+				Name string `json:"name"`
+			} `json:"configMap,omitempty"`
+			Secret *struct {
+				SecretName string `json:"secretName"`
+			} `json:"secret,omitempty"`
+			HostPath *struct {
+				Path string `json:"path"`
+			} `json:"hostPath,omitempty"`
+		} `json:"volumes"`
 	} `json:"spec"`
 	Status struct {
 		Phase      string `json:"phase"`
 		Reason     string `json:"reason"`
+		PodIP      string `json:"podIP"`
+		QOSClass   string `json:"qosClass"`
 		Conditions []struct {
 			Type   string `json:"type"`
 			Status string `json:"status"`
@@ -66,14 +121,15 @@ type kubePod struct {
 }
 
 type kubeContainerStatus struct {
-	Name         string              `json:"name"`
-	Ready        bool                `json:"ready"`
-	RestartCount int                 `json:"restartCount"`
-	State        kubeContainerState  `json:"state"`
-	LastState    kubeContainerState  `json:"lastState"`
+	Name         string             `json:"name"`
+	Ready        bool               `json:"ready"`
+	RestartCount int                `json:"restartCount"`
+	State        kubeContainerState `json:"state"`
+	LastState    kubeContainerState `json:"lastState"`
 }
 
 type kubeContainerState struct {
+	Running    *struct{}            `json:"running,omitempty"`
 	Waiting    *kubeWaitingState    `json:"waiting,omitempty"`
 	Terminated *kubeTerminatedState `json:"terminated,omitempty"`
 }
@@ -132,6 +188,13 @@ type nodeUsage struct {
 
 // BuildSnapshot converts raw Kubernetes API JSON payloads into a Culture ClusterSnapshot.
 func BuildSnapshot(contextID, clusterName string, nodesRaw, podsRaw, nodeMetricsRaw, podMetricsRaw []byte) (*model.ClusterSnapshot, error) {
+	return BuildSnapshotWithExtras(contextID, clusterName, nodesRaw, podsRaw, nodeMetricsRaw, podMetricsRaw, SnapshotExtras{})
+}
+
+// BuildSnapshotWithExtras parses cluster nodes, pods, metrics, and optional topology resources.
+func BuildSnapshotWithExtras(contextID, clusterName string, nodesRaw, podsRaw, nodeMetricsRaw, podMetricsRaw []byte, extras SnapshotExtras) (*model.ClusterSnapshot, error) {
+	now := time.Now().UTC()
+
 	var nl kubeNodeList
 	if err := json.Unmarshal(nodesRaw, &nl); err != nil {
 		return nil, fmt.Errorf("parse nodes json: %w", err)
@@ -221,20 +284,36 @@ func BuildSnapshot(contextID, clusterName string, nodesRaw, podsRaw, nodeMetrics
 		allocCPU := resourceQuantity(kn.Status.Allocatable, kn.Status.Capacity, "cpu")
 		allocMem := resourceQuantity(kn.Status.Allocatable, kn.Status.Capacity, "memory")
 
+		var allocCPUPtr, allocMemPtr, usedCPUPtr, usedMemPtr *int64
+		if allocCPU != "" {
+			if v, err := ParseCPUMilli(allocCPU); err == nil && v > 0 {
+				allocCPUPtr = &v
+			}
+		}
+		if allocMem != "" {
+			if v, err := ParseMemBytes(allocMem); err == nil && v > 0 {
+				allocMemPtr = &v
+			}
+		}
+
 		var cpuPct, memPct *int
 		if usage, ok := nodeMetrics[kn.Metadata.Name]; ok {
-			if usage.hasCPU && allocCPU != "" {
-				if capCPU, err := ParseCPUMilli(allocCPU); err == nil && capCPU > 0 {
-					pct := int(math.Round(float64(usage.cpuMilli) / float64(capCPU) * 100))
+			if usage.hasCPU {
+				u := usage.cpuMilli
+				usedCPUPtr = &u
+				if allocCPUPtr != nil && *allocCPUPtr > 0 {
+					pct := int(math.Round(float64(u) / float64(*allocCPUPtr) * 100))
 					if pct > 100 {
 						pct = 100
 					}
 					cpuPct = &pct
 				}
 			}
-			if usage.hasMem && allocMem != "" {
-				if capMem, err := ParseMemBytes(allocMem); err == nil && capMem > 0 {
-					pct := int(math.Round(float64(usage.memBytes) / float64(capMem) * 100))
+			if usage.hasMem {
+				u := usage.memBytes
+				usedMemPtr = &u
+				if allocMemPtr != nil && *allocMemPtr > 0 {
+					pct := int(math.Round(float64(u) / float64(*allocMemPtr) * 100))
 					if pct > 100 {
 						pct = 100
 					}
@@ -249,13 +328,20 @@ func BuildSnapshot(contextID, clusterName string, nodesRaw, podsRaw, nodeMetrics
 		}
 
 		ni := &model.NodeInfo{
-			ID:         id,
-			Name:       kn.Metadata.Name,
-			Ready:      ready,
-			Status:     status,
-			CPUPercent: cpuPct,
-			MemPercent: memPct,
-			Pods:       []model.PodInfo{},
+			ID:             id,
+			Name:           kn.Metadata.Name,
+			Ready:          ready,
+			Status:         status,
+			KubeletVersion: kn.Status.NodeInfo.KubeletVersion,
+			Roles:          extractNodeRoles(kn.Metadata.Labels),
+			AgeSec:         parseAgeSec(kn.Metadata.CreationTimestamp, now),
+			CPUPercent:     cpuPct,
+			MemPercent:     memPct,
+			AllocCPUMilli:  allocCPUPtr,
+			AllocMemBytes:  allocMemPtr,
+			UsedCPUMilli:   usedCPUPtr,
+			UsedMemBytes:   usedMemPtr,
+			Pods:           []model.PodInfo{},
 		}
 		nodesByName[kn.Metadata.Name] = ni
 		nodeList = append(nodeList, ni)
@@ -265,9 +351,9 @@ func BuildSnapshot(contextID, clusterName string, nodesRaw, podsRaw, nodeMetrics
 	totalReady := 0
 	totalPods := 0
 	notReady := 0
+	rawByPodID := make(map[string]kubePod)
 
 	for _, kp := range pl.Items {
-		// Finished CronJob and Job pods are no longer active workloads.
 		if kp.Status.Phase == "Succeeded" {
 			continue
 		}
@@ -276,17 +362,7 @@ func BuildSnapshot(contextID, clusterName string, nodesRaw, podsRaw, nodeMetrics
 		key := kp.Metadata.Namespace + "/" + kp.Metadata.Name
 
 		var cpuPtr, memPtr *int64
-		if usage, ok := podMetrics[key]; ok && mode != model.PodModeStarting {
-			if usage.hasCPU {
-				v := usage.cpuMilli
-				cpuPtr = &v
-			}
-			if usage.hasMem {
-				v := usage.memBytes
-				memPtr = &v
-			}
-		} else if usage, ok := podMetrics[key]; ok {
-			// Starting pods only show metrics when metrics-server actually has a sample.
+		if usage, ok := podMetrics[key]; ok {
 			if usage.hasCPU {
 				v := usage.cpuMilli
 				cpuPtr = &v
@@ -301,23 +377,43 @@ func BuildSnapshot(contextID, clusterName string, nodesRaw, podsRaw, nodeMetrics
 		if id == "" {
 			id = "pod:" + key
 		}
+		rawByPodID[id] = kp
 
 		nodeName := kp.Spec.NodeName
 		if nodeName == "" {
 			nodeName = "unscheduled"
 		}
 
+		containers, readyCount, cpuReq, cpuLim, memReq, memLim := parseContainers(kp)
+		vols, hasStorage := parseVolumes(kp)
+		ownerKind, ownerName := resolveOwner(kp)
+
 		pi := model.PodInfo{
-			ID:       id,
-			Name:     kp.Metadata.Name,
-			NS:       kp.Metadata.Namespace,
-			NodeName: nodeName,
-			Mode:     mode,
-			Status:   status,
-			LastExit: lastExit,
-			CPUMilli: cpuPtr,
-			MemBytes: memPtr,
-			Restarts: restarts,
+			ID:              id,
+			Name:            kp.Metadata.Name,
+			ShortName:       deriveShortName(kp.Metadata.Name, ownerKind, ownerName),
+			NS:              kp.Metadata.Namespace,
+			NodeName:        nodeName,
+			Mode:            mode,
+			Status:          status,
+			LastExit:        lastExit,
+			CPUMilli:        cpuPtr,
+			MemBytes:        memPtr,
+			CPURequestMilli: cpuReq,
+			CPULimitMilli:   cpuLim,
+			MemRequestBytes: memReq,
+			MemLimitBytes:   memLim,
+			Restarts:        restarts,
+			AgeSec:          parseAgeSec(kp.Metadata.CreationTimestamp, now),
+			PodIP:           kp.Status.PodIP,
+			OwnerKind:       ownerKind,
+			OwnerName:       ownerName,
+			QoSClass:        kp.Status.QOSClass,
+			ReadyContainers: readyCount,
+			ContainerCount:  len(containers),
+			HasStorage:      hasStorage,
+			Containers:      containers,
+			Volumes:         vols,
 		}
 
 		totalPods++
@@ -343,6 +439,12 @@ func BuildSnapshot(contextID, clusterName string, nodesRaw, podsRaw, nodeMetrics
 			}
 			nodesByName[kp.Spec.NodeName] = target
 			nodeList = append(nodeList, target)
+		}
+		if cpuReq != nil {
+			target.ReqCPUMilli += *cpuReq
+		}
+		if memReq != nil {
+			target.ReqMemBytes += *memReq
 		}
 		target.Pods = append(target.Pods, pi)
 	}
@@ -398,7 +500,7 @@ func BuildSnapshot(contextID, clusterName string, nodesRaw, podsRaw, nodeMetrics
 		clusterName = contextID
 	}
 
-	return &model.ClusterSnapshot{
+	snap := &model.ClusterSnapshot{
 		Source:        "live",
 		ContextID:     contextID,
 		ClusterName:   clusterName,
@@ -408,9 +510,26 @@ func BuildSnapshot(contextID, clusterName string, nodesRaw, podsRaw, nodeMetrics
 		PodsTotal:     totalPods,
 		NotReadyCount: notReady,
 		MetricsReady:  metricsReady,
-		UpdatedAt:     time.Now().UTC(),
+		UpdatedAt:     now,
 		Nodes:         finalNodes,
-	}, nil
+	}
+
+	// Build pointers into finalNodes so topology enrichment mutates the returned snapshot directly.
+	records := make(map[string]*podRecord, totalPods)
+	for i := range snap.Nodes {
+		for j := range snap.Nodes[i].Pods {
+			p := &snap.Nodes[i].Pods[j]
+			raw := rawByPodID[p.ID]
+			records[p.ID] = &podRecord{
+				pod:    p,
+				labels: raw.Metadata.Labels,
+				raw:    raw,
+			}
+		}
+	}
+	attachTopology(snap, records, extras)
+
+	return snap, nil
 }
 
 // ClassifyPod maps a Kubernetes Pod status to Culture's three health modes.
@@ -503,6 +622,219 @@ func ClassifyPod(p kubePod) (mode model.PodMode, status string, lastExit string,
 		fallback = "Unknown"
 	}
 	return model.PodModeStarting, fallback, lastExit, restarts
+}
+
+func parseContainers(kp kubePod) (
+	containers []model.ContainerInfo,
+	readyCount int,
+	totalCPUReq, totalCPULim, totalMemReq, totalMemLim *int64,
+) {
+	statusByName := make(map[string]kubeContainerStatus, len(kp.Status.ContainerStatuses)+len(kp.Status.InitContainerStatuses))
+	for _, cs := range kp.Status.InitContainerStatuses {
+		statusByName[cs.Name] = cs
+	}
+	for _, cs := range kp.Status.ContainerStatuses {
+		statusByName[cs.Name] = cs
+	}
+
+	var sumCPUReq, sumCPULim, sumMemReq, sumMemLim int64
+	var hasCPUReq, hasCPULim, hasMemReq, hasMemLim bool
+
+	appendContainer := func(name, image string, portNums []int, reqs, lims map[string]string) {
+		cs := statusByName[name]
+		if cs.Ready {
+			readyCount++
+		}
+
+		cState := "Running"
+		switch {
+		case cs.State.Waiting != nil && cs.State.Waiting.Reason != "":
+			cState = cs.State.Waiting.Reason
+		case cs.State.Terminated != nil:
+			cState = formatTerminated(cs.State.Terminated)
+			if cState == "" {
+				cState = "Terminated"
+			}
+		case cs.State.Running != nil:
+			cState = "Running"
+		case !cs.Ready:
+			cState = "Pending"
+		}
+
+		ports := make([]int, 0, len(portNums))
+		seenPort := make(map[int]struct{})
+		for _, pt := range portNums {
+			if pt > 0 {
+				if _, ok := seenPort[pt]; !ok {
+					seenPort[pt] = struct{}{}
+					ports = append(ports, pt)
+				}
+			}
+		}
+
+		var cCPUReq, cCPULim, cMemReq, cMemLim *int64
+		if raw := reqs["cpu"]; raw != "" {
+			if v, err := ParseCPUMilli(raw); err == nil {
+				cCPUReq = &v
+				sumCPUReq += v
+				hasCPUReq = true
+			}
+		}
+		if raw := lims["cpu"]; raw != "" {
+			if v, err := ParseCPUMilli(raw); err == nil {
+				cCPULim = &v
+				sumCPULim += v
+				hasCPULim = true
+			}
+		}
+		if raw := reqs["memory"]; raw != "" {
+			if v, err := ParseMemBytes(raw); err == nil {
+				cMemReq = &v
+				sumMemReq += v
+				hasMemReq = true
+			}
+		}
+		if raw := lims["memory"]; raw != "" {
+			if v, err := ParseMemBytes(raw); err == nil {
+				cMemLim = &v
+				sumMemLim += v
+				hasMemLim = true
+			}
+		}
+
+		containers = append(containers, model.ContainerInfo{
+			Name:            name,
+			Image:           image,
+			Ready:           cs.Ready,
+			State:           cState,
+			Restarts:        cs.RestartCount,
+			Ports:           ports,
+			CPURequestMilli: cCPUReq,
+			CPULimitMilli:   cCPULim,
+			MemRequestBytes: cMemReq,
+			MemLimitBytes:   cMemLim,
+		})
+	}
+
+	for _, c := range kp.Spec.Containers {
+		ports := make([]int, 0, len(c.Ports))
+		for _, pt := range c.Ports {
+			ports = append(ports, pt.ContainerPort)
+		}
+		appendContainer(c.Name, c.Image, ports, c.Resources.Requests, c.Resources.Limits)
+	}
+	for _, ic := range kp.Spec.InitContainers {
+		if ic.RestartPolicy != "Always" {
+			continue
+		}
+		ports := make([]int, 0, len(ic.Ports))
+		for _, pt := range ic.Ports {
+			ports = append(ports, pt.ContainerPort)
+		}
+		appendContainer(ic.Name, ic.Image, ports, ic.Resources.Requests, ic.Resources.Limits)
+	}
+
+	if hasCPUReq {
+		totalCPUReq = &sumCPUReq
+	}
+	if hasCPULim {
+		totalCPULim = &sumCPULim
+	}
+	if hasMemReq {
+		totalMemReq = &sumMemReq
+	}
+	if hasMemLim {
+		totalMemLim = &sumMemLim
+	}
+	return containers, readyCount, totalCPUReq, totalCPULim, totalMemReq, totalMemLim
+}
+
+func parseVolumes(kp kubePod) ([]model.VolumeRef, bool) {
+	var vols []model.VolumeRef
+	hasStorage := false
+	for _, v := range kp.Spec.Volumes {
+		switch {
+		case v.PersistentVolumeClaim != nil:
+			hasStorage = true
+			vols = append(vols, model.VolumeRef{Kind: "pvc", Name: v.PersistentVolumeClaim.ClaimName})
+		case v.ConfigMap != nil:
+			vols = append(vols, model.VolumeRef{Kind: "configMap", Name: v.ConfigMap.Name})
+		case v.Secret != nil:
+			vols = append(vols, model.VolumeRef{Kind: "secret", Name: v.Secret.SecretName})
+		case v.HostPath != nil:
+			vols = append(vols, model.VolumeRef{Kind: "hostPath", Name: v.HostPath.Path})
+		}
+	}
+	return vols, hasStorage
+}
+
+func resolveOwner(kp kubePod) (string, string) {
+	if len(kp.Metadata.OwnerReferences) == 0 {
+		return "", ""
+	}
+	ref := kp.Metadata.OwnerReferences[0]
+	if ref.Kind == "ReplicaSet" {
+		// Standard Deployment ReplicaSet names end with a 6-10 char pod-template-hash.
+		if idx := strings.LastIndex(ref.Name, "-"); idx > 0 {
+			suffix := ref.Name[idx+1:]
+			if len(suffix) >= 6 && len(suffix) <= 10 && isHexOrAlnum(suffix) {
+				return "Deployment", ref.Name[:idx]
+			}
+		}
+	}
+	return ref.Kind, ref.Name
+}
+
+func deriveShortName(podName, ownerKind, ownerName string) string {
+	if ownerName != "" && ownerKind != "Node" {
+		return ownerName
+	}
+	parts := strings.Split(podName, "-")
+	if len(parts) >= 3 && len(parts[len(parts)-1]) == 5 {
+		return strings.Join(parts[:len(parts)-2], "-")
+	}
+	if len(parts) >= 2 && len(parts[len(parts)-1]) == 5 {
+		return strings.Join(parts[:len(parts)-1], "-")
+	}
+	return podName
+}
+
+func isHexOrAlnum(s string) bool {
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'z')) {
+			return false
+		}
+	}
+	return true
+}
+
+func extractNodeRoles(labels map[string]string) []string {
+	var roles []string
+	for k := range labels {
+		if strings.HasPrefix(k, "node-role.kubernetes.io/") {
+			role := strings.TrimPrefix(k, "node-role.kubernetes.io/")
+			if role != "" {
+				roles = append(roles, role)
+			}
+		}
+	}
+	sort.Strings(roles)
+	return roles
+}
+
+func parseAgeSec(ts string, now time.Time) int64 {
+	if ts == "" {
+		return 0
+	}
+	t, err := time.Parse(time.RFC3339, ts)
+	if err != nil {
+		return 0
+	}
+	sec := int64(now.Sub(t).Seconds())
+	if sec < 0 {
+		return 0
+	}
+	return sec
 }
 
 func formatTerminated(t *kubeTerminatedState) string {

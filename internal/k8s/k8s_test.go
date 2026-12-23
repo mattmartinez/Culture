@@ -155,7 +155,6 @@ func TestBuildSnapshotClassificationAndMetrics(t *testing.T) {
 		t.Fatalf("node MemPercent = %v, want 50", n.MemPercent)
 	}
 
-	// Sorted: failing, starting, ready.
 	if n.Pods[0].Mode != model.PodModeFailing || n.Pods[0].Status != "CrashLoopBackOff" || n.Pods[0].LastExit != "OOMKilled" || n.Pods[0].Restarts != 9 {
 		t.Fatalf("failing pod mismatch: %+v", n.Pods[0])
 	}
@@ -164,5 +163,68 @@ func TestBuildSnapshotClassificationAndMetrics(t *testing.T) {
 	}
 	if n.Pods[2].Mode != model.PodModeReady || n.Pods[2].CPUMilli == nil || *n.Pods[2].CPUMilli != 553 {
 		t.Fatalf("ready pod mismatch: %+v", n.Pods[2])
+	}
+}
+
+func TestTopologyExtraction(t *testing.T) {
+	nodesJSON := []byte(`{"items":[{"metadata":{"name":"k3s-01","uid":"n1"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}`)
+	podsJSON := []byte(`{"items":[
+		{"metadata":{"name":"traefik-abc12-xyz99","namespace":"kube-system","uid":"p-traefik","labels":{"app":"traefik"},"ownerReferences":[{"kind":"ReplicaSet","name":"traefik-abc12345"}]},"spec":{"nodeName":"k3s-01","containers":[{"name":"traefik","image":"traefik:3.8","ports":[{"containerPort":8000}]}]},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}},
+		{"metadata":{"name":"speaker-rnw8h","namespace":"metallb-system","uid":"p-speaker","labels":{"app":"metallb"}},"spec":{"nodeName":"k3s-01","containers":[{"name":"speaker","image":"speaker:v0.16"}]},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}},
+		{"metadata":{"name":"cert-manager-5946b9c5d-h529g","namespace":"cert-manager","uid":"p-cm","labels":{"app":"cert-manager"}},"spec":{"nodeName":"k3s-01","containers":[{"name":"cert-manager","image":"cm:v1.22"}]},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}},
+		{"metadata":{"name":"local-path-provisioner-9669574b5-j58zk","namespace":"kube-system","uid":"p-lpp","labels":{"app":"lpp"}},"spec":{"nodeName":"k3s-01","containers":[{"name":"lpp","image":"lpp:v0.0.38"}]},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}},
+		{"metadata":{"name":"vault-9f758997d-qk45l","namespace":"vault","uid":"p-vault","labels":{"app":"vault"},"ownerReferences":[{"kind":"ReplicaSet","name":"vault-9f758997d"}]},"spec":{"nodeName":"k3s-01","volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"vault-data"}}],"containers":[{"name":"vault","image":"bluehelix-vault:v1","resources":{"requests":{"cpu":"50m","memory":"128Mi"},"limits":{"cpu":"500m","memory":"512Mi"}}}]},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}
+	]}`)
+
+	extras := SnapshotExtras{
+		ServicesRaw: []byte(`{"items":[
+			{"metadata":{"name":"traefik","namespace":"kube-system"},"spec":{"type":"LoadBalancer","selector":{"app":"traefik"},"ports":[{"port":80,"protocol":"TCP"}]},"status":{"loadBalancer":{"ingress":[{"ip":"10.23.20.240"}]}}},
+			{"metadata":{"name":"vault","namespace":"vault"},"spec":{"type":"ClusterIP","clusterIP":"10.43.196.169","selector":{"app":"vault"},"ports":[{"port":80,"protocol":"TCP"}]}}
+		]}`),
+		IngressesRaw: []byte(`{"items":[
+			{"metadata":{"name":"vault","namespace":"vault"},"spec":{"ingressClassName":"traefik","tls":[{"hosts":["vault.lan"],"secretName":"vault-tls"}],"rules":[{"host":"vault.lan","http":{"paths":[{"backend":{"service":{"name":"vault"}}}]}}]}}
+		]}`),
+		PVCsRaw: []byte(`{"items":[
+			{"metadata":{"name":"vault-data","namespace":"vault"},"spec":{"storageClassName":"local-path"},"status":{"capacity":{"storage":"1Gi"}}}
+		]}`),
+		CertificatesRaw: []byte(`{"items":[
+			{"metadata":{"name":"vault-tls","namespace":"vault"},"spec":{"secretName":"vault-tls"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}
+		]}`),
+	}
+
+	snap, err := BuildSnapshotWithExtras("default", "default", nodesJSON, podsJSON, nil, nil, extras)
+	if err != nil {
+		t.Fatalf("BuildSnapshotWithExtras failed: %v", err)
+	}
+
+	kinds := make(map[string]bool)
+	for _, e := range snap.Edges {
+		kinds[e.Kind+":"+e.Label] = true
+	}
+	for _, want := range []string{
+		"ingress:vault.lan",
+		"loadbalancer:10.23.20.240",
+		"tls:vault-tls",
+		"storage:vault-data · 1Gi",
+	} {
+		if !kinds[want] {
+			t.Fatalf("missing expected edge %q; got %+v", want, snap.Edges)
+		}
+	}
+
+	var vaultPod *model.PodInfo
+	for i := range snap.Nodes[0].Pods {
+		if snap.Nodes[0].Pods[i].ID == "p-vault" {
+			vaultPod = &snap.Nodes[0].Pods[i]
+		}
+	}
+	if vaultPod == nil {
+		t.Fatalf("vault pod not found")
+	}
+	if vaultPod.ShortName != "vault" || vaultPod.OwnerKind != "Deployment" || vaultPod.OwnerName != "vault" {
+		t.Fatalf("unexpected vault owner/shortName: %+v", vaultPod)
+	}
+	if !vaultPod.HasIngress || !vaultPod.HasStorage || vaultPod.CPULimitMilli == nil || *vaultPod.CPULimitMilli != 500 {
+		t.Fatalf("unexpected vault cues/limits: %+v", vaultPod)
 	}
 }

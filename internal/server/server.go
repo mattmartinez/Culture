@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/mattmartinez/Culture/internal/history"
 	"github.com/mattmartinez/Culture/internal/model"
 	"github.com/mattmartinez/Culture/internal/sim"
 )
@@ -17,6 +19,8 @@ import (
 type LiveProvider interface {
 	ListContexts(ctx context.Context) ([]model.ContextInfo, error)
 	FetchSnapshot(ctx context.Context, contextID string) (*model.ClusterSnapshot, error)
+	FetchEvents(ctx context.Context, contextID, namespace, kind, name string) ([]model.EventInfo, error)
+	FetchLogs(ctx context.Context, contextID, namespace, pod, container string, tailLines int) ([]string, error)
 	WatchChanges(ctx context.Context, contextID string, onChange func())
 }
 
@@ -31,8 +35,9 @@ type Config struct {
 
 // Server serves the Culture UI and real-time cluster API.
 type Server struct {
-	cfg Config
-	mux *http.ServeMux
+	cfg     Config
+	mux     *http.ServeMux
+	history *history.Store
 }
 
 // New constructs a configured Culture Server.
@@ -41,8 +46,9 @@ func New(cfg Config) *Server {
 		cfg.PollInterval = 5 * time.Second
 	}
 	s := &Server{
-		cfg: cfg,
-		mux: http.NewServeMux(),
+		cfg:     cfg,
+		mux:     http.NewServeMux(),
+		history: history.NewStore(),
 	}
 	s.routes()
 	return s
@@ -56,6 +62,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/contexts", s.handleContexts)
 	s.mux.HandleFunc("GET /api/snapshot", s.handleSnapshot)
 	s.mux.HandleFunc("GET /api/stream", s.handleStream)
+	s.mux.HandleFunc("GET /api/events", s.handleEvents)
+	s.mux.HandleFunc("GET /api/logs", s.handleLogs)
 
 	if s.cfg.StaticFS != nil {
 		fileServer := http.FileServer(http.FS(s.cfg.StaticFS))
@@ -109,6 +117,64 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	source := r.URL.Query().Get("source")
+	contextID := r.URL.Query().Get("context")
+	namespace := r.URL.Query().Get("namespace")
+	kind := r.URL.Query().Get("kind")
+	name := r.URL.Query().Get("name")
+
+	if name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing object name"})
+		return
+	}
+	if source == "simulation" || s.cfg.Live == nil {
+		writeJSON(w, http.StatusOK, model.EventsPayload{Events: sim.Events(kind, name)})
+		return
+	}
+
+	events, err := s.cfg.Live.FetchEvents(r.Context(), contextID, namespace, kind, name)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, model.EventsPayload{Events: events})
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	source := r.URL.Query().Get("source")
+	contextID := r.URL.Query().Get("context")
+	namespace := r.URL.Query().Get("namespace")
+	pod := r.URL.Query().Get("pod")
+	container := r.URL.Query().Get("container")
+	tail, _ := strconv.Atoi(r.URL.Query().Get("tail"))
+	if tail <= 0 {
+		tail = 60
+	}
+
+	if pod == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing pod name"})
+		return
+	}
+	if source == "simulation" || s.cfg.Live == nil {
+		writeJSON(w, http.StatusOK, model.LogsPayload{
+			Container: container,
+			Lines:     sim.Logs(pod, container),
+		})
+		return
+	}
+
+	lines, err := s.cfg.Live.FetchLogs(r.Context(), contextID, namespace, pod, container, tail)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, model.LogsPayload{
+		Container: container,
+		Lines:     lines,
+	})
 }
 
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
@@ -212,7 +278,12 @@ func (s *Server) fetchSnapshot(ctx context.Context, source, contextID string) (*
 	if s.cfg.Live == nil {
 		return nil, fmt.Errorf("live Kubernetes provider is unavailable")
 	}
-	return s.cfg.Live.FetchSnapshot(ctx, contextID)
+	snap, err := s.cfg.Live.FetchSnapshot(ctx, contextID)
+	if err != nil {
+		return nil, err
+	}
+	s.history.Record(snap)
+	return snap, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

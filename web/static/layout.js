@@ -151,7 +151,7 @@ export function layoutNodes(nodes, width, height, small) {
 
 	// Iterative repulsion with early centering, followed by pure separation passes to guarantee dark channels.
 	for (let iter = 0; iter < 220; iter++) {
-		const centerPull = iter < 100 ? (1 - iter / 100) : 0;
+		const centerPull = iter < 100 ? 1 - iter / 100 : 0;
 		for (let i = 0; i < items.length; i++) {
 			const a = items[i];
 			for (let j = i + 1; j < items.length; j++) {
@@ -253,12 +253,12 @@ export function layoutNodes(nodes, width, height, small) {
 }
 
 // Allocate stable, non-overlapping relative pod coordinates inside a node membrane.
-export function arrangePods(node) {
+// When groupByNamespace is true (live clusters), pods in the same namespace settle into neighboring sectors.
+export function arrangePods(node, groupByNamespace = false) {
 	const pods = node.pods;
 	const m = pods.length;
 	if (m === 0) return;
 
-	// Scale disc size softly by memory usage within the node when samples exist.
 	let minMem = Infinity;
 	let maxMem = 0;
 	for (const p of pods) {
@@ -269,11 +269,72 @@ export function arrangePods(node) {
 	}
 	const hasSpread = maxMem > minMem;
 
+	if (groupByNamespace && m > 2) {
+		// Assign each namespace an angular sector weighted by pod count so siblings cluster organically.
+		const groups = new Map();
+		for (const p of pods) {
+			if (!groups.has(p.ns)) groups.set(p.ns, []);
+			groups.get(p.ns).push(p);
+		}
+		const nsList = [...groups.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+
+		let cursor = -PI * 0.65;
+		const targets = new Map();
+		for (const [, list] of nsList) {
+			const span = (list.length / m) * TAU;
+			const mid = cursor + span * 0.5;
+			list.forEach((p, idx) => {
+				const memNorm = p.memBytes != null && hasSpread ? (p.memBytes - minMem) / (maxMem - minMem) : p.vr;
+				const sizeBase = 0.4 + 0.34 * memNorm;
+				p.r = (sizeBase / sqrt(max(m, 3))) * (p.mode ? 1.24 : 1);
+
+				// Edge/LoadBalancer pods sit nearer the rim; central apps float closer to the middle.
+				const subAngle = list.length === 1 ? mid : cursor + ((idx + 0.5) / list.length) * span;
+				const radial = p.hasLoadBalancer ? 0.62 : 0.28 + ((idx % 3) * 0.17) + (list.length === 1 ? 0.16 : 0);
+				p.x = radial * cos(subAngle);
+				p.y = radial * sin(subAngle);
+				targets.set(p, { ax: cos(mid) * 0.46, ay: sin(mid) * 0.46 });
+			});
+			cursor += span;
+		}
+
+		for (let iter = 0; iter < 80; iter++) {
+			const pull = iter < 35 ? 0.015 * (1 - iter / 35) : 0;
+			for (let i = 0; i < m; i++) {
+				const p = pods[i];
+				if (pull > 0) {
+					const tgt = targets.get(p);
+					p.x += (tgt.ax - p.x) * pull;
+					p.y += (tgt.ay - p.y) * pull;
+				}
+				for (let j = i + 1; j < m; j++) {
+					const b = pods[j];
+					const dx = p.x - b.x;
+					const dy = p.y - b.y;
+					const d = hypot(dx, dy) || 0.01;
+					const pad = p.ns === b.ns ? 0.11 : 0.16;
+					const over = p.r + b.r + pad - d;
+					if (over > 0) {
+						const f = (over * 0.45) / d;
+						p.x += dx * f;
+						p.y += dy * f;
+						b.x -= dx * f;
+						b.y -= dy * f;
+					}
+				}
+				const lim = 0.86 - p.r;
+				const d = hypot(p.x, p.y);
+				if (d > lim && d > 0) {
+					p.x *= lim / d;
+					p.y *= lim / d;
+				}
+			}
+		}
+		return;
+	}
+
 	pods.forEach((p, i) => {
-		const memNorm =
-			p.memBytes != null && hasSpread
-				? (p.memBytes - minMem) / (maxMem - minMem)
-				: p.vr;
+		const memNorm = p.memBytes != null && hasSpread ? (p.memBytes - minMem) / (maxMem - minMem) : p.vr;
 		const ang = 2.399963 * i + 1.7 * node.skinIndex;
 		const rr = i === 0 ? 0.115 : sqrt((i + 0.2) / m) * 0.81;
 		p.x = rr * cos(ang);

@@ -9,7 +9,18 @@ const canvas = $("scope");
 const portraitCanvas = $("portrait");
 const tooltip = $("tooltip");
 const banner = $("banner");
+const drawer = $("drawer");
+const drawerBody = $("drawer-body");
 const renderer = new MicroscopeRenderer(canvas, portraitCanvas);
+
+const VEIN_KIND_LABELS = {
+	ingress: "Ingress",
+	loadbalancer: "LoadBalancer",
+	tls: "TLS cert",
+	storage: "Storage",
+	service: "Service",
+	sibling: "Group",
+};
 
 const state = {
 	mode: "simulation",
@@ -20,6 +31,8 @@ const state = {
 	snapshot: null,
 	nodes: [],
 	pods: [],
+	podById: new Map(),
+	edges: [],
 	problems: [],
 	picked: null,
 	hover: null,
@@ -29,6 +42,11 @@ const state = {
 	stream: null,
 	connecting: false,
 	podTraits: new Map(),
+	drawerOpen: false,
+	drawerTab: "connections",
+	eventsCache: new Map(),
+	logsCache: new Map(),
+	selectedContainer: "",
 };
 
 function formatCPU(milli) {
@@ -50,6 +68,22 @@ function formatPercent(val) {
 	return val == null ? "—" : `${val}%`;
 }
 
+function formatAge(sec) {
+	if (!sec || sec < 0) return "—";
+	if (sec < 60) return `${sec}s`;
+	const mins = Math.floor(sec / 60);
+	if (mins < 60) return `${mins}m`;
+	const hrs = Math.floor(mins / 60);
+	if (hrs < 48) return `${hrs}h`;
+	return `${Math.floor(hrs / 24)}d`;
+}
+
+function shortImage(img) {
+	if (!img) return "—";
+	const parts = img.split("/");
+	return parts[parts.length - 1];
+}
+
 function getPodTraits(id) {
 	let t = state.podTraits.get(id);
 	if (!t) {
@@ -63,6 +97,17 @@ function getPodTraits(id) {
 		state.podTraits.set(id, t);
 	}
 	return t;
+}
+
+function renderOptions() {
+	return {
+		showMicroLabels: state.mode === "live",
+		dimUnrelated: state.mode === "live" || state.drawerOpen || !!state.hover,
+	};
+}
+
+function redrawFrame() {
+	renderer.draw(state.nodes, state.picked, state.hover, state.clock, state.edges, state.podById, renderOptions());
 }
 
 function updatePlayButton() {
@@ -120,7 +165,6 @@ function renderTabs() {
 
 function applySnapshot(snap, preserveSelection = true) {
 	const prevId = preserveSelection && state.picked ? state.picked.id : null;
-	const prevLayoutKey = state.nodes.map((n) => `${n.id}:${n.pods.length}`).join("|");
 
 	state.snapshot = snap;
 	state.connecting = false;
@@ -129,6 +173,7 @@ function applySnapshot(snap, preserveSelection = true) {
 
 	const nodes = [];
 	const pods = [];
+	const podById = new Map();
 	const problems = [];
 
 	snap.nodes.forEach((rawNode, index) => {
@@ -138,11 +183,22 @@ function applySnapshot(snap, preserveSelection = true) {
 			name: rawNode.name,
 			ready: rawNode.ready,
 			status: rawNode.status,
+			kubeletVersion: rawNode.kubeletVersion || "",
+			roles: rawNode.roles || [],
+			ageSec: rawNode.ageSec || 0,
 			cpuPercent: rawNode.cpuPercent,
 			memPercent: rawNode.memPercent,
+			allocCpuMilli: rawNode.allocCpuMilli,
+			allocMemBytes: rawNode.allocMemBytes,
+			usedCpuMilli: rawNode.usedCpuMilli,
+			usedMemBytes: rawNode.usedMemBytes,
+			reqCpuMilli: rawNode.reqCpuMilli || 0,
+			reqMemBytes: rawNode.reqMemBytes || 0,
 			podsReady: rawNode.podsReady,
 			podsTotal: rawNode.podsTotal,
 			virtualGroup: !!rawNode.virtualGroup,
+			cpuHistory: rawNode.cpuHistory || [],
+			memHistory: rawNode.memHistory || [],
 			pods: [],
 			x: 0,
 			y: 0,
@@ -157,6 +213,7 @@ function applySnapshot(snap, preserveSelection = true) {
 			const pod = {
 				id: rawPod.id,
 				name: rawPod.name,
+				shortName: rawPod.shortName || rawPod.name,
 				ns: rawPod.ns,
 				nodeName: rawPod.nodeName,
 				node,
@@ -165,7 +222,28 @@ function applySnapshot(snap, preserveSelection = true) {
 				lastExit: rawPod.lastExit || "",
 				cpuMilli: rawPod.cpuMilli,
 				memBytes: rawPod.memBytes,
+				cpuRequestMilli: rawPod.cpuRequestMilli,
+				cpuLimitMilli: rawPod.cpuLimitMilli,
+				memRequestBytes: rawPod.memRequestBytes,
+				memLimitBytes: rawPod.memLimitBytes,
 				restarts: rawPod.restarts,
+				ageSec: rawPod.ageSec || 0,
+				podIp: rawPod.podIp || "",
+				ownerKind: rawPod.ownerKind || "",
+				ownerName: rawPod.ownerName || "",
+				qosClass: rawPod.qosClass || "",
+				readyContainers: rawPod.readyContainers || 0,
+				containerCount: rawPod.containerCount || 1,
+				hasIngress: !!rawPod.hasIngress,
+				hasLoadBalancer: !!rawPod.hasLoadBalancer,
+				hasStorage: !!rawPod.hasStorage,
+				containers: rawPod.containers || [],
+				volumes: rawPod.volumes || [],
+				services: rawPod.services || [],
+				ingresses: rawPod.ingresses || [],
+				certificates: rawPod.certificates || [],
+				cpuHistory: rawPod.cpuHistory || [],
+				memHistory: rawPod.memHistory || [],
 				phase: traits.phase,
 				rot: traits.rot,
 				tilt: traits.tilt,
@@ -180,6 +258,7 @@ function applySnapshot(snap, preserveSelection = true) {
 			};
 			node.pods.push(pod);
 			pods.push(pod);
+			podById.set(pod.id, pod);
 			if (pod.mode > 0) {
 				problems.push(pod);
 			}
@@ -190,11 +269,12 @@ function applySnapshot(snap, preserveSelection = true) {
 	problems.sort((a, b) => b.mode - a.mode);
 	state.nodes = nodes;
 	state.pods = pods;
+	state.podById = podById;
+	state.edges = snap.edges || [];
 	state.problems = problems;
 	state.hover = null;
 	tooltip.hidden = true;
 
-	// Header stats line.
 	$("stats").hidden = false;
 	const title = snap.distro && snap.source === "live" ? `${snap.clusterName} · ${snap.distro}` : snap.clusterName;
 	$("cluster").textContent = title;
@@ -213,29 +293,37 @@ function applySnapshot(snap, preserveSelection = true) {
 		alertsBtn.classList.add("clear");
 	}
 
-	// Preserve current selection across live stream refreshes whenever possible.
 	let nextPicked = null;
 	if (prevId) {
-		nextPicked = pods.find((p) => p.id === prevId) || nodes.find((n) => n.id === prevId) || null;
+		nextPicked = podById.get(prevId) || nodes.find((n) => n.id === prevId) || null;
 	}
 	if (!nextPicked) {
-		nextPicked = problems[0] || pods[0] || nodes[0] || null;
+		// In live healthy clusters, default to an edge gateway pod (like traefik) so veins appear immediately.
+		nextPicked =
+			problems[0] ||
+			(snap.source === "live" ? pods.find((p) => p.hasLoadBalancer) : null) ||
+			pods[0] ||
+			nodes[0] ||
+			null;
 	}
 	state.picked = nextPicked;
 
-	const nextLayoutKey = nodes.map((n) => `${n.id}:${n.pods.length}`).join("|");
-	if (nextLayoutKey !== prevLayoutKey || !renderer.backdrop) {
-		renderer.rebuildBackdrop(state.nodes);
-	} else {
-		// Copy existing membrane coordinates and rebuild only pod packing if counts match.
-		renderer.rebuildBackdrop(state.nodes);
-	}
-
+	renderer.rebuildBackdrop(state.nodes, snap.source === "live");
 	inspect(state.picked);
 }
 
+function getEdgesForPod(pod) {
+	if (!pod || !pod.node) return [];
+	return state.edges.filter((e) => e.fromPodId === pod.id || e.toPodId === pod.id);
+}
+
 function inspect(item) {
+	const changed = state.picked?.id !== item?.id;
 	state.picked = item;
+	if (changed) {
+		state.selectedContainer = item?.containers?.[0]?.name || "";
+	}
+
 	const metricsEl = $("metrics");
 	metricsEl.replaceChildren();
 
@@ -246,8 +334,10 @@ function inspect(item) {
 		$("status").className = "";
 		$("prev").disabled = true;
 		$("next").disabled = true;
+		$("details-label").textContent = "Details";
 		renderer.drawPortrait(null);
-		renderer.draw(state.nodes, state.picked, state.hover, state.clock);
+		redrawFrame();
+		if (state.drawerOpen) renderDrawer();
 		return;
 	}
 
@@ -263,35 +353,47 @@ function inspect(item) {
 	if (isPod) {
 		if (item.mode === 2) {
 			stats = [
-				["Node", item.nodeName || "—"],
-				["Last exit", item.lastExit || "—"],
-				["Restarts", String(item.restarts)],
+				["Node", item.nodeName || "—", ""],
+				["Last exit", item.lastExit || "—", ""],
+				["Restarts", String(item.restarts), ""],
 			];
 		} else {
+			const cpuSub = item.cpuMilli != null && item.cpuLimitMilli ? ` / ${formatCPU(item.cpuLimitMilli)}` : "";
+			const memSub = item.memBytes != null && item.memLimitBytes ? ` / ${formatMemory(item.memLimitBytes)}` : "";
 			stats = [
-				["Node", item.nodeName || "—"],
-				["CPU", formatCPU(item.cpuMilli)],
-				["Memory", formatMemory(item.memBytes)],
-				["Restarts", String(item.restarts)],
+				["Node", item.nodeName || "—", ""],
+				["CPU", formatCPU(item.cpuMilli), cpuSub],
+				["Memory", formatMemory(item.memBytes), memSub],
+				["Restarts", String(item.restarts), ""],
 			];
 		}
 	} else {
 		stats = [
-			["Pods ready", `${item.podsReady} / ${item.podsTotal}`],
-			["CPU", formatPercent(item.cpuPercent)],
-			["Memory", formatPercent(item.memPercent)],
+			["Pods ready", `${item.podsReady} / ${item.podsTotal}`, ""],
+			["CPU", formatPercent(item.cpuPercent), ""],
+			["Memory", formatPercent(item.memPercent), ""],
+			["Age", formatAge(item.ageSec), ""],
 		];
 	}
 
-	for (const [key, val] of stats) {
+	for (const [key, val, sub] of stats) {
 		const cell = document.createElement("div");
 		const k = document.createElement("small");
 		const v = document.createElement("b");
 		k.textContent = key;
 		v.textContent = val;
+		if (sub) {
+			const dim = document.createElement("span");
+			dim.className = "dim";
+			dim.textContent = sub;
+			v.append(dim);
+		}
 		cell.append(k, v);
 		metricsEl.appendChild(cell);
 	}
+
+	const linkCount = isPod ? getEdgesForPod(item).length : item.pods.length;
+	$("details-label").textContent = isPod && linkCount > 0 ? `Details · ${linkCount}` : "Details";
 
 	const pool = isPod ? state.pods : state.nodes;
 	const canPage = pool.length > 1;
@@ -299,7 +401,438 @@ function inspect(item) {
 	$("next").disabled = !canPage;
 
 	renderer.drawPortrait(item);
-	renderer.draw(state.nodes, state.picked, state.hover, state.clock);
+	redrawFrame();
+
+	if (state.drawerOpen) {
+		renderDrawer();
+		if (state.drawerTab === "live") {
+			loadEventsFor(item);
+		}
+	}
+}
+
+function setDrawerOpen(open) {
+	state.drawerOpen = open;
+	drawer.hidden = !open;
+	$("app").classList.toggle("drawer-open", open);
+	$("details-btn").setAttribute("aria-expanded", String(open));
+	if (open) {
+		renderDrawer();
+		if (state.drawerTab === "live" && state.picked) {
+			loadEventsFor(state.picked);
+		}
+	}
+	requestAnimationFrame(() => {
+		if (state.nodes.length > 0 && renderer.rebuildBackdrop(state.nodes, state.mode === "live")) {
+			redrawFrame();
+		}
+	});
+}
+
+function setDrawerTab(tab) {
+	state.drawerTab = tab;
+	for (const btn of drawer.querySelectorAll(".drawer-tabs button")) {
+		btn.setAttribute("aria-selected", String(btn.dataset.tab === tab));
+	}
+	renderDrawer();
+	if (tab === "live" && state.picked) {
+		loadEventsFor(state.picked);
+	}
+}
+
+function renderDrawer() {
+	drawerBody.replaceChildren();
+	const item = state.picked;
+	if (!item) {
+		drawerBody.append(el("p", "drawer-empty", "Select a pod or node to inspect its connections, spec, and telemetry."));
+		return;
+	}
+	if (state.drawerTab === "connections") {
+		renderConnectionsTab(item);
+	} else if (state.drawerTab === "spec") {
+		renderSpecTab(item);
+	} else {
+		renderLiveTab(item);
+	}
+}
+
+function renderConnectionsTab(item) {
+	const grid = el("div", "drawer-grid");
+	if (!item.node) {
+		// Node view: show node-level edge count and direct workload jumps.
+		const sec = el("div", "drawer-section");
+		sec.append(el("h3", "", `Workloads on ${item.name} (${item.pods.length})`));
+		const list = el("div", "vein-list");
+		for (const p of item.pods.slice(0, 12)) {
+			const btn = document.createElement("button");
+			btn.type = "button";
+			btn.className = "vein-item";
+			const left = el("span", "vein-left");
+			left.append(el("i", `vein-dot ${p.hasLoadBalancer ? "loadbalancer" : p.hasIngress ? "ingress" : p.hasStorage ? "storage" : "sibling"}`));
+			left.append(el("span", "vein-name", `${p.ns} / ${p.shortName}`));
+			btn.append(left, el("span", "vein-meta", `${formatCPU(p.cpuMilli)} · ${formatMemory(p.memBytes)}`));
+			btn.addEventListener("click", () => inspect(p));
+			list.append(btn);
+		}
+		sec.append(list);
+		grid.append(sec);
+		drawerBody.append(grid);
+		return;
+	}
+
+	const edges = getEdgesForPod(item);
+	const veinsSec = el("div", "drawer-section");
+	veinsSec.append(el("h3", "", `Capillary veins (${edges.length})`));
+	if (edges.length === 0) {
+		veinsSec.append(el("p", "drawer-empty", "No direct Ingress, LoadBalancer, certificate, or storage links detected."));
+	} else {
+		const list = el("div", "vein-list");
+		for (const e of edges) {
+			const outgoing = e.fromPodId === item.id;
+			const otherId = outgoing ? e.toPodId : e.fromPodId;
+			const other = state.podById.get(otherId);
+			if (!other) continue;
+
+			const btn = document.createElement("button");
+			btn.type = "button";
+			btn.className = "vein-item";
+			const left = el("span", "vein-left");
+			left.append(el("i", `vein-dot ${e.kind}`));
+			const dir = outgoing ? "to " : "from ";
+			left.append(el("span", "vein-name", `${dir}${other.shortName}`));
+			const kindText = VEIN_KIND_LABELS[e.kind] || e.kind;
+			btn.append(left, el("span", "vein-meta", `${kindText} · ${e.label}`));
+			btn.addEventListener("click", () => inspect(other));
+			list.append(btn);
+		}
+		veinsSec.append(list);
+	}
+	grid.append(veinsSec);
+
+	const resSec = el("div", "drawer-section");
+	resSec.append(el("h3", "", "Network, storage, and config"));
+	const chips = el("div", "chip-list");
+
+	for (const ing of item.ingresses) {
+		const a = document.createElement("a");
+		a.className = "chip";
+		a.href = `${ing.tls ? "https" : "http"}://${ing.host}`;
+		a.target = "_blank";
+		a.rel = "noreferrer";
+		a.append(document.createTextNode(ing.host), el("small", "", ing.tls ? "HTTPS" : "HTTP"));
+		chips.append(a);
+	}
+	for (const svc of item.services) {
+		const chip = el("span", "chip");
+		const ip = svc.externalIp || svc.clusterIp || "";
+		const ports = (svc.ports || []).slice(0, 2).join(",");
+		chip.append(document.createTextNode(`svc/${svc.name}`), el("small", "", `${svc.type} ${ip} ${ports}`.trim()));
+		chips.append(chip);
+	}
+	for (const cert of item.certificates) {
+		const chip = el("span", "chip");
+		chip.append(document.createTextNode(`cert/${cert.name}`), el("small", "", cert.ready ? "Ready" : "Pending"));
+		chips.append(chip);
+	}
+	for (const vol of item.volumes) {
+		const chip = el("span", "chip");
+		const tag = vol.kind === "pvc" ? `pvc/${vol.name}` : vol.kind === "configMap" ? `cm/${vol.name}` : `${vol.kind}/${vol.name}`;
+		const meta = [vol.capacity, vol.storageClass].filter(Boolean).join(" · ");
+		chip.append(document.createTextNode(tag), ...(meta ? [el("small", "", meta)] : []));
+		chips.append(chip);
+	}
+	if (chips.childElementCount === 0) {
+		resSec.append(el("p", "drawer-empty", "No services, ingresses, or mounted volumes attached."));
+	} else {
+		resSec.append(chips);
+	}
+	grid.append(resSec);
+	drawerBody.append(grid);
+}
+
+function renderSpecTab(item) {
+	if (!item.node) {
+		const facts = el("div", "spec-facts");
+		facts.append(
+			makeFact("Kubelet", item.kubeletVersion || "—"),
+			makeFact("Roles", item.roles.length ? item.roles.join(", ") : "worker"),
+			makeFact("Allocatable CPU", formatCPU(item.allocCpuMilli)),
+			makeFact("Allocatable memory", formatMemory(item.allocMemBytes)),
+			makeFact("Requested CPU", formatCPU(item.reqCpuMilli)),
+			makeFact("Requested memory", formatMemory(item.reqMemBytes)),
+		);
+		drawerBody.append(facts);
+
+		const topSec = el("div", "drawer-section");
+		topSec.append(el("h3", "", "Top pods by memory"));
+		const sorted = [...item.pods].sort((a, b) => (b.memBytes || 0) - (a.memBytes || 0)).slice(0, 6);
+		const list = el("div", "vein-list");
+		for (const p of sorted) {
+			const btn = document.createElement("button");
+			btn.type = "button";
+			btn.className = "vein-item";
+			btn.append(
+				el("span", "vein-name", `${p.ns} / ${p.shortName}`),
+				el("span", "vein-meta", `${formatMemory(p.memBytes)} · ${formatCPU(p.cpuMilli)} · ${p.restarts} restarts`),
+			);
+			btn.addEventListener("click", () => inspect(p));
+			list.append(btn);
+		}
+		topSec.append(list);
+		drawerBody.append(topSec);
+		return;
+	}
+
+	const facts = el("div", "spec-facts");
+	const owner = item.ownerKind ? `${item.ownerKind} / ${item.ownerName}` : "Standalone pod";
+	facts.append(
+		makeFact("Owner", owner),
+		makeFact("Pod IP", item.podIp || "—"),
+		makeFact("Containers", `${item.readyContainers} / ${item.containerCount}`),
+		makeFact("QoS", item.qosClass || "—"),
+		makeFact("Age", formatAge(item.ageSec)),
+	);
+	drawerBody.append(facts);
+
+	for (const c of item.containers) {
+		const row = el("div", "container-row");
+		const head = el("div", "container-head");
+		const left = el("span", "");
+		left.append(document.createTextNode(c.name + " "));
+		const st = el("span", "");
+		st.id = "";
+		st.style.color = c.ready ? "#ff8e94" : "#ffbf75";
+		st.textContent = `· ${c.state}`;
+		left.append(st);
+
+		const ports = c.ports?.length ? ` · ports ${c.ports.join(", ")}` : "";
+		head.append(left, el("span", "container-image", `${shortImage(c.image)}${ports}`));
+		row.append(head);
+
+		const meters = el("div", "meters");
+		const cpuUse = item.containers.length === 1 ? item.cpuMilli : null;
+		const memUse = item.containers.length === 1 ? item.memBytes : null;
+		meters.append(
+			makeMeter("CPU", cpuUse, c.cpuRequestMilli, c.cpuLimitMilli, formatCPU),
+			makeMeter("Memory", memUse, c.memRequestBytes, c.memLimitBytes, formatMemory),
+		);
+		row.append(meters);
+		drawerBody.append(row);
+	}
+}
+
+function renderLiveTab(item) {
+	const sparkGrid = el("div", "spark-grid");
+	if (item.node) {
+		sparkGrid.append(
+			makeSparkCard("CPU history", item.cpuHistory, formatCPU(item.cpuMilli), item.cpuLimitMilli ? `limit ${formatCPU(item.cpuLimitMilli)}` : "no limit", item.cpuLimitMilli),
+			makeSparkCard("Memory history", item.memHistory, formatMemory(item.memBytes), item.memLimitBytes ? `limit ${formatMemory(item.memLimitBytes)}` : "no limit", item.memLimitBytes),
+		);
+	} else {
+		sparkGrid.append(
+			makeSparkCard("Node CPU %", item.cpuHistory, formatPercent(item.cpuPercent), "rolling samples", 100),
+			makeSparkCard("Node memory %", item.memHistory, formatPercent(item.memPercent), "rolling samples", 100),
+		);
+	}
+	drawerBody.append(sparkGrid);
+
+	const evSec = el("div", "drawer-section");
+	evSec.append(el("h3", "", "Recent Kubernetes events"));
+	const evKey = `${state.mode}|${state.activeContext[state.mode]}|${item.id}`;
+	const evState = state.eventsCache.get(evKey);
+	if (!evState || evState.loading) {
+		evSec.append(el("p", "drawer-empty", "Loading events…"));
+	} else if (evState.error) {
+		evSec.append(el("p", "drawer-empty", evState.error));
+	} else if (evState.events.length === 0) {
+		evSec.append(el("p", "drawer-empty", "No recent events recorded for this object."));
+	} else {
+		const list = el("div", "event-list");
+		for (const ev of evState.events.slice(0, 8)) {
+			const row = el("div", `event-row${ev.type === "Warning" ? " warn" : ""}`);
+			row.append(
+				el("span", "event-age", ev.count > 1 ? `${formatAge(ev.ageSec)} ×${ev.count}` : formatAge(ev.ageSec)),
+				el("span", "event-reason", ev.reason),
+				el("span", "event-msg", ev.message),
+			);
+			list.append(row);
+		}
+		evSec.append(list);
+	}
+	drawerBody.append(evSec);
+
+	if (item.node) {
+		const logSec = el("div", "drawer-section");
+		const bar = el("div", "logs-bar");
+		bar.append(el("h3", "", "Container logs"));
+		const controls = el("div", "logs-controls");
+
+		if (item.containers.length > 1) {
+			const sel = document.createElement("select");
+			for (const c of item.containers) {
+				const opt = document.createElement("option");
+				opt.value = c.name;
+				opt.textContent = c.name;
+				opt.selected = c.name === state.selectedContainer;
+				sel.append(opt);
+			}
+			sel.addEventListener("change", () => {
+				state.selectedContainer = sel.value;
+				loadLogsFor(item, true);
+			});
+			controls.append(sel);
+		}
+
+		const containerName = state.selectedContainer || item.containers[0]?.name || "";
+		const logKey = `${evKey}|${containerName}`;
+		const logState = state.logsCache.get(logKey);
+
+		const loadBtn = document.createElement("button");
+		loadBtn.type = "button";
+		loadBtn.textContent = logState && !logState.loading ? "Refresh" : "Load last 60 lines";
+		loadBtn.addEventListener("click", () => loadLogsFor(item, true));
+		controls.append(loadBtn);
+		bar.append(controls);
+		logSec.append(bar);
+
+		if (logState?.loading) {
+			logSec.append(el("p", "drawer-empty", "Fetching container logs…"));
+		} else if (logState?.error) {
+			logSec.append(el("p", "drawer-empty", logState.error));
+		} else if (logState?.lines) {
+			const pre = el("pre", "log-pre", logState.lines.length ? logState.lines.join("\n") : "(no log output)");
+			logSec.append(pre);
+		}
+		drawerBody.append(logSec);
+	}
+}
+
+async function loadEventsFor(item) {
+	const ctx = state.activeContext[state.mode];
+	const key = `${state.mode}|${ctx}|${item.id}`;
+	const existing = state.eventsCache.get(key);
+	if (existing && Date.now() - existing.ts < 8000) return;
+
+	state.eventsCache.set(key, { loading: true, events: [], ts: Date.now() });
+	if (state.drawerOpen && state.drawerTab === "live") renderDrawer();
+
+	const kind = item.node ? "Pod" : "Node";
+	const ns = item.node ? item.ns : "";
+	const url = `/api/events?source=${encodeURIComponent(state.mode)}&context=${encodeURIComponent(ctx)}&namespace=${encodeURIComponent(ns)}&kind=${kind}&name=${encodeURIComponent(item.name)}`;
+	try {
+		const res = await fetch(url);
+		const data = await res.json();
+		if (!res.ok) throw new Error(data.error || "failed to load events");
+		state.eventsCache.set(key, { loading: false, events: data.events || [], ts: Date.now() });
+	} catch (err) {
+		state.eventsCache.set(key, { loading: false, events: [], error: err.message, ts: Date.now() });
+	}
+	if (state.drawerOpen && state.drawerTab === "live" && state.picked?.id === item.id) {
+		renderDrawer();
+	}
+}
+
+async function loadLogsFor(item, force = false) {
+	if (!item?.node) return;
+	const ctx = state.activeContext[state.mode];
+	const container = state.selectedContainer || item.containers[0]?.name || "";
+	const key = `${state.mode}|${ctx}|${item.id}|${container}`;
+	if (!force && state.logsCache.has(key)) return;
+
+	state.logsCache.set(key, { loading: true });
+	if (state.drawerOpen && state.drawerTab === "live") renderDrawer();
+
+	const url = `/api/logs?source=${encodeURIComponent(state.mode)}&context=${encodeURIComponent(ctx)}&namespace=${encodeURIComponent(item.ns)}&pod=${encodeURIComponent(item.name)}&container=${encodeURIComponent(container)}&tail=60`;
+	try {
+		const res = await fetch(url);
+		const data = await res.json();
+		if (!res.ok) throw new Error(data.error || "failed to load logs");
+		state.logsCache.set(key, { loading: false, lines: data.lines || [] });
+	} catch (err) {
+		state.logsCache.set(key, { loading: false, error: err.message });
+	}
+	if (state.drawerOpen && state.drawerTab === "live" && state.picked?.id === item.id) {
+		renderDrawer();
+	}
+}
+
+function makeFact(label, value) {
+	const d = el("div", "spec-fact");
+	d.append(el("small", "", label), el("b", "", value));
+	return d;
+}
+
+function makeMeter(label, used, req, lim, fmt) {
+	const wrap = el("div", "");
+	const head = el("div", "meter-label");
+	const detail = [
+		req != null ? `req ${fmt(req)}` : "",
+		lim != null ? `lim ${fmt(lim)}` : "",
+	]
+		.filter(Boolean)
+		.join(" · ") || "unbounded";
+	head.append(el("span", "", `${label} `), el("strong", "", used != null ? `${fmt(used)} (${detail})` : detail));
+
+	const track = el("div", "meter-track");
+	const fill = el("div", "meter-fill");
+	let pct = 0;
+	if (used != null && lim != null && lim > 0) {
+		pct = Math.min(100, Math.round((used / lim) * 100));
+		if (pct >= 80) fill.classList.add("warn");
+	} else if (used != null && req != null && req > 0) {
+		pct = Math.min(100, Math.round((used / req) * 50));
+	}
+	fill.style.width = `${pct}%`;
+	track.append(fill);
+	wrap.append(head, track);
+	return wrap;
+}
+
+function makeSparkCard(title, samples, currentText, subText, ceiling) {
+	const card = el("div", "spark-card");
+	const head = el("div", "spark-head");
+	head.append(el("small", "", title), el("span", "", `${currentText} · ${subText}`));
+	card.append(head);
+
+	const svgNS = "http://www.w3.org/2000/svg";
+	const svg = document.createElementNS(svgNS, "svg");
+	svg.setAttribute("class", "spark-svg");
+	svg.setAttribute("viewBox", "0 0 200 36");
+	svg.setAttribute("preserveAspectRatio", "none");
+
+	const vals = samples && samples.length > 0 ? samples : [];
+	if (vals.length === 0) {
+		card.append(el("p", "drawer-empty", "Collecting samples…"));
+		return card;
+	}
+
+	const maxVal = Math.max(...vals, ceiling || 0, 1);
+	const pts = vals.map((v, i) => {
+		const x = vals.length === 1 ? 200 : (i / (vals.length - 1)) * 200;
+		const y = 33 - (v / maxVal) * 29;
+		return `${x.toFixed(1)},${y.toFixed(1)}`;
+	});
+
+	const area = document.createElementNS(svgNS, "polygon");
+	area.setAttribute("points", `0,36 ${pts.join(" ")} 200,36`);
+	area.setAttribute("fill", "rgba(250,34,65,0.16)");
+
+	const poly = document.createElementNS(svgNS, "polyline");
+	poly.setAttribute("points", pts.join(" "));
+	poly.setAttribute("fill", "none");
+	poly.setAttribute("stroke", "#fa2241");
+	poly.setAttribute("stroke-width", "1.6");
+
+	svg.append(area, poly);
+	card.append(svg);
+	return card;
+}
+
+function el(tag, className, text) {
+	const node = document.createElement(tag);
+	if (className) node.className = className;
+	if (text != null) node.textContent = text;
+	return node;
 }
 
 function cycle(items, delta) {
@@ -362,7 +895,7 @@ function clearHover() {
 	tooltip.hidden = true;
 	canvas.style.cursor = "default";
 	if (!state.playing) {
-		renderer.draw(state.nodes, state.picked, state.hover, state.clock);
+		redrawFrame();
 	}
 }
 
@@ -381,9 +914,13 @@ canvas.addEventListener("pointermove", (e) => {
 	tooltip.textContent = hit.name;
 
 	const desc = document.createElement("small");
-	desc.textContent = hit.node
-		? `${hit.ns} / ${hit.status}`
-		: `${hit.podsReady} of ${hit.podsTotal} pods ready`;
+	if (hit.node) {
+		const linkCount = getEdgesForPod(hit).length;
+		const linkSuffix = linkCount ? ` · ${linkCount} ${linkCount === 1 ? "link" : "links"}` : "";
+		desc.textContent = `${hit.ns} / ${hit.status}${linkSuffix}`;
+	} else {
+		desc.textContent = `${hit.podsReady} of ${hit.podsTotal} pods ready`;
+	}
 	tooltip.appendChild(desc);
 
 	const x = e.clientX - rect.left;
@@ -392,7 +929,7 @@ canvas.addEventListener("pointermove", (e) => {
 	tooltip.style.top = `${y > tooltip.offsetHeight + 20 ? y - tooltip.offsetHeight - 13 : y + 15}px`;
 
 	if (!state.playing) {
-		renderer.draw(state.nodes, state.picked, state.hover, state.clock);
+		redrawFrame();
 	}
 });
 
@@ -401,6 +938,13 @@ canvas.addEventListener("click", (e) => {
 	const hit = renderer.hitTest(state.nodes, e.clientX, e.clientY);
 	clearHover();
 	if (hit) inspect(hit);
+});
+canvas.addEventListener("dblclick", (e) => {
+	const hit = renderer.hitTest(state.nodes, e.clientX, e.clientY);
+	if (hit) {
+		inspect(hit);
+		setDrawerOpen(true);
+	}
 });
 
 $("prev").addEventListener("click", () => {
@@ -414,12 +958,17 @@ $("next").addEventListener("click", () => {
 });
 
 $("alerts").addEventListener("click", () => cycle(state.problems, 1));
+$("details-btn").addEventListener("click", () => setDrawerOpen(!state.drawerOpen));
+$("drawer-close").addEventListener("click", () => setDrawerOpen(false));
+for (const btn of drawer.querySelectorAll(".drawer-tabs button")) {
+	btn.addEventListener("click", () => setDrawerTab(btn.dataset.tab));
+}
 
 $("play").addEventListener("click", () => {
 	state.playing = !state.playing;
 	updatePlayButton();
 	if (!state.playing) {
-		renderer.draw(state.nodes, state.picked, state.hover, state.clock);
+		redrawFrame();
 	}
 });
 
@@ -446,9 +995,17 @@ $("expand").addEventListener("click", async () => {
 });
 
 document.addEventListener("keydown", (e) => {
-	if (e.key === "Escape") $("app").classList.remove("enlarged");
+	if (e.target.tagName === "SELECT" || e.target.tagName === "INPUT") return;
+	if (e.key === "Escape") {
+		if (state.drawerOpen) setDrawerOpen(false);
+		$("app").classList.remove("enlarged");
+	}
 	if (e.key === "ArrowRight") $("next").click();
 	if (e.key === "ArrowLeft") $("prev").click();
+	if ((e.key === "i" || e.key === "Enter") && !e.metaKey && !e.ctrlKey && !e.altKey && e.target.tagName !== "BUTTON") {
+		e.preventDefault();
+		setDrawerOpen(!state.drawerOpen);
+	}
 	if (e.key === "n" && !e.metaKey && !e.ctrlKey && !e.altKey) $("alerts").click();
 	if (e.key === "f" && !e.metaKey && !e.ctrlKey && !e.altKey) $("expand").click();
 	if (e.code === "Space" && e.target.tagName !== "BUTTON") {
@@ -461,7 +1018,7 @@ function tick(ts) {
 	if (ts - state.lastFrame > 31) {
 		if (state.playing && !document.hidden && state.nodes.length > 0) {
 			state.clock += Math.min(0.08, (ts - state.lastFrame) / 1000);
-			renderer.draw(state.nodes, state.picked, state.hover, state.clock);
+			redrawFrame();
 		}
 		state.lastFrame = ts;
 	}
@@ -469,8 +1026,8 @@ function tick(ts) {
 }
 
 new ResizeObserver(() => {
-	if (state.nodes.length > 0 && renderer.rebuildBackdrop(state.nodes)) {
-		renderer.draw(state.nodes, state.picked, state.hover, state.clock);
+	if (state.nodes.length > 0 && renderer.rebuildBackdrop(state.nodes, state.mode === "live")) {
+		redrawFrame();
 	}
 }).observe(canvas);
 

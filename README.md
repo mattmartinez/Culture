@@ -9,9 +9,11 @@ Each node appears as a translucent wine membrane. Each active pod floats inside 
 ## Features
 
 - Connects to live Kubernetes clusters through `kubectl`, supporting multiple kubeconfig contexts and real-time updates over Server-Sent Events.
+- Extracts real pod relationships from Services, Ingresses, MetalLB LoadBalancers, cert-manager Certificates, and PersistentVolumeClaims, drawing curved capillary veins on selection.
+- Groups pods by namespace inside live node membranes, shows quiet workload micro-labels, and marks gateway, storage, and multi-container pods with subtle red-palette cues.
+- Keeps the bottom inspector strip minimal and expands a three-tab drawer (`Connections`, `Spec`, and `Live`) for clickable vein traversal, container requests and limits, rolling processor and memory sparklines, recent Kubernetes Events, and on-demand container logs.
 - Reads node and pod resource usage from the Kubernetes Metrics Application Programming Interface when available, and displays dashes for unavailable samples.
 - Includes four simulated reference clusters (`EKS`, `K3s`, `RKE2`, and `K8s`) for demos and offline inspection.
-- Packs clusters of any size into non-overlapping membranes with spatial node labels and responsive desktop, compact, and phone layouts.
 - Compiles into a single Go binary with no external module dependencies and embedded Anton and OpenMono Kinky fonts.
 
 ## Requirements
@@ -42,7 +44,9 @@ Available command-line flags are listed below.
 
 ## Controls
 
-- Click any pod disc, node membrane, or node label to inspect it in the bottom strip.
+- Click any pod disc, node membrane, or node label to inspect it in the bottom strip and illuminate its capillary veins.
+- Click `Details`, double-click a pod or node, or press `i` or `Enter` to toggle the `Connections`, `Spec`, and `Live` drawer.
+- Click any linked workload inside the `Connections` tab to jump directly along that vein.
 - Click the unready summary in the upper right or press `n` to step through failing and starting pods.
 - Click the previous and next buttons or press `ArrowLeft` and `ArrowRight` to step through pods or nodes.
 - Press `Space` or click the pause button to freeze or resume motion.
@@ -51,16 +55,18 @@ Available command-line flags are listed below.
 ## Project layout
 
 - `main.go` parses command-line flags, starts the Hypertext Transfer Protocol server, and handles shutdown signals.
-- `internal/model/types.go` defines cluster snapshots, nodes, pods, and context payloads.
+- `internal/model/types.go` defines cluster snapshots, topology edges, container specs, events, logs, and context payloads.
+- `internal/history/ring.go` retains in-memory rolling processor and memory series for sparklines.
 - `internal/k8s/quantity.go` parses Kubernetes processor and memory quantity strings.
-- `internal/k8s/classify.go` classifies active pods into ready, starting, and failing states while filtering finished jobs.
-- `internal/k8s/client.go` discovers kubeconfig contexts, loads nodes, pods, and metrics in parallel, and streams watch events.
-- `internal/sim/sim.go` generates the four deterministic simulation clusters.
+- `internal/k8s/classify.go` classifies active pods into ready, starting, and failing states, extracts container requests and limits, and filters finished jobs.
+- `internal/k8s/topology.go` matches Services, Ingresses, LoadBalancers, Certificates, and PersistentVolumeClaims into verified pod veins.
+- `internal/k8s/client.go` discovers kubeconfig contexts, loads cluster resources in parallel, fetches events and container logs on demand, and streams watch events.
+- `internal/sim/sim.go` generates the four deterministic simulation clusters with synthetic edges, events, and logs.
 - `internal/server/server.go` serves the JavaScript Object Notation endpoints, Server-Sent Events stream, and embedded web assets.
 - `web/embed.go` embeds the static frontend and bundled font files into the binary.
-- `web/static/layout.js` computes curated presets for one through seven nodes and general organic packing for larger clusters.
-- `web/static/renderer.js` generates procedural membranes and biconcave pod discs on a 2D canvas.
-- `web/static/app.js` manages cluster switching, live stream updates, selection preservation, and keyboard navigation.
+- `web/static/layout.js` computes curated presets for one through seven nodes, namespace-aware pod clustering, and general organic packing for larger clusters.
+- `web/static/renderer.js` generates procedural membranes, biconcave pod discs, biological cues, capillary veins, and micro-labels on a 2D canvas.
+- `web/static/app.js` manages cluster switching, live stream updates, the expandable inspector drawer, and keyboard navigation.
 
 ## License
 

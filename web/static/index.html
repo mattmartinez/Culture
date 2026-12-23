@@ -61,8 +61,23 @@
 				<span class="key"><i></i>Ready</span>
 				<span class="key"><i class="pending"></i>Starting</span>
 				<span class="key"><i class="fault"></i>Failing</span>
-				<span id="help">Select a pod or node to inspect</span>
+				<span class="key cue-key"><i class="edge-cue"></i>Gateway</span>
+				<span class="key cue-key"><i class="storage-cue"></i>Storage</span>
+				<span id="help">Select a pod or node · Press i for details</span>
 			</div>
+
+			<section id="drawer" class="drawer" hidden aria-label="Workload details">
+				<div class="drawer-bar">
+					<div class="drawer-tabs" role="tablist">
+						<button type="button" role="tab" data-tab="connections" aria-selected="true">Connections</button>
+						<button type="button" role="tab" data-tab="spec" aria-selected="false">Spec</button>
+						<button type="button" role="tab" data-tab="live" aria-selected="false">Live</button>
+					</div>
+					<button id="drawer-close" type="button" class="drawer-close" title="Close details (i)" aria-label="Close details">Close ▾</button>
+				</div>
+				<div id="drawer-body" class="drawer-body"></div>
+			</section>
+
 			<div class="inspect" aria-live="polite">
 				<canvas id="portrait" width="144" height="144"></canvas>
 				<div class="identity">
@@ -73,17 +88,23 @@
 					</div>
 				</div>
 				<div id="metrics"></div>
-				<div class="paging">
-					<button id="prev" type="button" title="Previous" aria-label="Previous">
-						<svg stroke="currentColor" fill="none" viewBox="0 0 16 16" stroke-width="1.8">
-							<path d="M10.5 2 5 8l5.5 6"/>
-						</svg>
+				<div class="inspect-actions">
+					<button id="details-btn" type="button" class="details-btn" aria-expanded="false" title="Toggle connections, spec, and live telemetry (i)">
+						<span id="details-label">Details</span>
+						<span class="caret" aria-hidden="true">▴</span>
 					</button>
-					<button id="next" type="button" title="Next" aria-label="Next">
-						<svg stroke="currentColor" fill="none" viewBox="0 0 16 16" stroke-width="1.8">
-							<path d="m5.5 2 5.5 6-5.5 6"/>
-						</svg>
-					</button>
+					<div class="paging">
+						<button id="prev" type="button" title="Previous" aria-label="Previous">
+							<svg stroke="currentColor" fill="none" viewBox="0 0 16 16" stroke-width="1.8">
+								<path d="M10.5 2 5 8l5.5 6"/>
+							</svg>
+						</button>
+						<button id="next" type="button" title="Next" aria-label="Next">
+							<svg stroke="currentColor" fill="none" viewBox="0 0 16 16" stroke-width="1.8">
+								<path d="m5.5 2 5.5 6-5.5 6"/>
+							</svg>
+						</button>
+					</div>
 				</div>
 			</div>
 		</footer>
