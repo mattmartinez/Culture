@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width,initial-scale=1">
+	<title>CULTURE · Kubernetes under the microscope</title>
+	<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<main>
+	<div id="app">
+		<header>
+			<h1>
+				<svg viewBox="0 0 42 56" aria-hidden="true">
+					<path fill="currentColor" d="M19 3Q21 -1 23 3L38 28a20 20 0 1 1-34 0Z"/>
+					<g fill="#090507">
+						<circle cx="16.5" cy="34" r="5.5"/>
+						<circle cx="25" cy="25" r="3"/>
+						<circle cx="28" cy="39" r="3.6"/>
+					</g>
+				</svg>CULTURE
+			</h1>
+			<nav aria-label="Clusters" id="tabs"></nav>
+			<div id="tools">
+				<button class="state" id="state" type="button" title="Switch between live cluster and simulation">Simulation</button>
+				<button id="play" type="button" aria-label="Pause motion"></button>
+				<button id="expand" type="button" aria-label="Fullscreen" title="Fullscreen">
+					<svg viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" fill="none">
+						<path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/>
+					</svg>
+				</button>
+			</div>
+		</header>
+
+		<div class="stats" id="stats" hidden>
+			<span class="cluster">
+				<svg viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true">
+					<path d="M2 6l10-4 10 4-10 4zM2 11l10 5 10-5M2 16l10 5 10-5"/>
+				</svg>
+				<strong id="cluster"></strong>
+			</span>
+			<span class="stat"><strong id="nodes"></strong> <span id="nodes-label">nodes</span></span>
+			<span class="stat"><strong id="count"></strong> pods ready</span>
+			<button id="alerts" type="button" title="Select next pod that needs attention">
+				<svg viewBox="0 0 20 20" aria-hidden="true">
+					<path fill="currentColor" d="M10 1 20 19H0Z"/>
+					<path stroke="#200709" stroke-width="2" d="M10 7v6m0 1.6v2"/>
+				</svg>
+				<span id="acount"></span>
+			</button>
+		</div>
+
+		<div id="view">
+			<canvas id="scope" aria-label="Kubernetes node membranes containing pod cells. Use arrow keys to inspect pods." tabindex="0"></canvas>
+			<div id="tooltip" hidden></div>
+			<div id="banner" hidden role="status"></div>
+		</div>
+
+		<footer>
+			<div class="legend">
+				<span class="key"><i></i>Ready</span>
+				<span class="key"><i class="pending"></i>Starting</span>
+				<span class="key"><i class="fault"></i>Failing</span>
+				<span id="help">Select a pod or node to inspect</span>
+			</div>
+			<div class="inspect" aria-live="polite">
+				<canvas id="portrait" width="144" height="144"></canvas>
+				<div class="identity">
+					<div id="path"></div>
+					<div class="line">
+						<span id="kind"></span>
+						<span id="status"></span>
+					</div>
+				</div>
+				<div id="metrics"></div>
+				<div class="paging">
+					<button id="prev" type="button" title="Previous" aria-label="Previous">
+						<svg stroke="currentColor" fill="none" viewBox="0 0 16 16" stroke-width="1.8">
+							<path d="M10.5 2 5 8l5.5 6"/>
+						</svg>
+					</button>
+					<button id="next" type="button" title="Next" aria-label="Next">
+						<svg stroke="currentColor" fill="none" viewBox="0 0 16 16" stroke-width="1.8">
+							<path d="m5.5 2 5.5 6-5.5 6"/>
+						</svg>
+					</button>
+				</div>
+			</div>
+		</footer>
+	</div>
+</main>
+<script type="module" src="/app.js"></script>
+</body>
+</html>
