@@ -277,7 +277,35 @@ nav button[aria-pressed="true"] {
 	width: 100%;
 	height: 100%;
 	display: block;
-	touch-action: pan-y;
+	touch-action: none;
+}
+
+#view.zoomed #scope {
+	mask-image: linear-gradient(to bottom, transparent 0%, #000 7%, #000 95%, transparent 100%);
+	-webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 7%, #000 95%, transparent 100%);
+}
+
+#scope.panning {
+	cursor: grabbing !important;
+}
+
+#zoom-pill {
+	position: absolute;
+	right: var(--pad);
+	top: 1.15em;
+	z-index: 3;
+	padding: 0.28em 0.65em;
+	background: #16080df0;
+	border: 1px solid #682832;
+	border-radius: 2px;
+	color: #f0cfd1;
+	font-size: 0.84em;
+	letter-spacing: 0.04em;
+}
+
+#zoom-pill:hover {
+	border-color: var(--r);
+	color: var(--ivory);
 }
 
 #app:fullscreen,

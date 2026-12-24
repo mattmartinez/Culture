@@ -44,6 +44,8 @@ Available command-line flags are listed below.
 
 ## Controls
 
+- Scroll the mouse wheel over the microscope field to zoom smoothly toward the cursor from `0.75x` to `6.0x` at full resolution, and drag to pan.
+- Press `0` or click the magnification pill to reset zoom and pan, or press `+` and `-` to step zoom.
 - Click any pod disc, node membrane, or node label to inspect it in the bottom strip and illuminate its capillary veins.
 - Click `Details`, double-click a pod or node, or press `i` or `Enter` to toggle the `Connections`, `Spec`, and `Live` drawer.
 - Click any linked workload inside the `Connections` tab to jump directly along that vein.

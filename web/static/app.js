@@ -22,6 +22,9 @@ const VEIN_KIND_LABELS = {
 	sibling: "Group",
 };
 
+const MIN_ZOOM = 0.75;
+const MAX_ZOOM = 6.0;
+
 const state = {
 	mode: "simulation",
 	liveContexts: [],
@@ -47,6 +50,8 @@ const state = {
 	eventsCache: new Map(),
 	logsCache: new Map(),
 	selectedContainer: "",
+	cam: { zoom: 1, targetZoom: 1, tx: 0, ty: 0, targetTx: 0, targetTy: 0 },
+	drag: { active: false, moved: false, startX: 0, startY: 0, origTx: 0, origTy: 0 },
 };
 
 function formatCPU(milli) {
@@ -106,8 +111,115 @@ function renderOptions() {
 	};
 }
 
+function clampCameraTarget() {
+	const cam = state.cam;
+	cam.targetZoom = clamp(cam.targetZoom, MIN_ZOOM, MAX_ZOOM);
+	if (cam.targetZoom <= 1.001) {
+		const w = renderer.width || 0;
+		const h = renderer.height || 0;
+		if (Math.abs(cam.targetZoom - 1) < 0.015) {
+			cam.targetZoom = 1;
+			cam.targetTx = 0;
+			cam.targetTy = 0;
+			return;
+		}
+		const maxPanX = w * 0.25;
+		const maxPanY = h * 0.25;
+		const cx = w * 0.5 * (1 - cam.targetZoom);
+		const cy = h * 0.5 * (1 - cam.targetZoom);
+		cam.targetTx = clamp(cam.targetTx, cx - maxPanX, cx + maxPanX);
+		cam.targetTy = clamp(cam.targetTy, cy - maxPanY, cy + maxPanY);
+		return;
+	}
+	const w = renderer.width || 0;
+	const h = renderer.height || 0;
+	const padX = w * 0.45;
+	const padY = h * 0.45;
+	cam.targetTx = clamp(cam.targetTx, w * (1 - cam.targetZoom) - padX, padX);
+	cam.targetTy = clamp(cam.targetTy, h * (1 - cam.targetZoom) - padY, padY);
+}
+
+function resetCamera(instant = false) {
+	const cam = state.cam;
+	cam.targetZoom = 1;
+	cam.targetTx = 0;
+	cam.targetTy = 0;
+	if (instant) {
+		cam.zoom = 1;
+		cam.tx = 0;
+		cam.ty = 0;
+	}
+	updateZoomPill();
+	redrawFrame();
+}
+
+function zoomAt(screenX, screenY, factor) {
+	const cam = state.cam;
+	const oldZoom = cam.targetZoom;
+	const nextZoom = clamp(oldZoom * factor, MIN_ZOOM, MAX_ZOOM);
+	if (Math.abs(nextZoom - oldZoom) < 0.0005) return;
+
+	// Anchor the exact world point under the cursor so the universe expands cleanly around it.
+	const wx = (screenX - cam.targetTx) / oldZoom;
+	const wy = (screenY - cam.targetTy) / oldZoom;
+	cam.targetZoom = nextZoom;
+	cam.targetTx = screenX - wx * nextZoom;
+	cam.targetTy = screenY - wy * nextZoom;
+	clampCameraTarget();
+	updateZoomPill();
+}
+
+function focusCameraOn(item) {
+	if (!item || state.cam.targetZoom <= 1.05) return;
+	const wx = item.node ? item.cx : item.x;
+	const wy = item.node ? item.cy : item.y;
+	if (!wx && !wy) return;
+	const sx = wx * state.cam.targetZoom + state.cam.targetTx;
+	const sy = wy * state.cam.targetZoom + state.cam.targetTy;
+	const marginX = renderer.width * 0.16;
+	const marginY = renderer.height * 0.16;
+	if (sx < marginX || sx > renderer.width - marginX || sy < marginY || sy > renderer.height - marginY) {
+		state.cam.targetTx = renderer.width * 0.5 - wx * state.cam.targetZoom;
+		state.cam.targetTy = renderer.height * 0.5 - wy * state.cam.targetZoom;
+		clampCameraTarget();
+	}
+}
+
+function updateZoomPill() {
+	const pill = $("zoom-pill");
+	const z = state.cam.targetZoom;
+	const shifted = Math.abs(state.cam.targetTx) > 4 || Math.abs(state.cam.targetTy) > 4;
+	const isZoomed = !(Math.abs(z - 1) < 0.02 && !shifted);
+	$("view").classList.toggle("zoomed", isZoomed);
+	if (!isZoomed) {
+		pill.hidden = true;
+	} else {
+		pill.hidden = false;
+		pill.textContent = `${z.toFixed(1)}× · Reset`;
+	}
+}
+
+function stepCamera() {
+	const cam = state.cam;
+	const dz = cam.targetZoom - cam.zoom;
+	const dx = cam.targetTx - cam.tx;
+	const dy = cam.targetTy - cam.ty;
+	if (Math.abs(dz) < 0.0008 && Math.abs(dx) < 0.15 && Math.abs(dy) < 0.15) {
+		const changed = cam.zoom !== cam.targetZoom || cam.tx !== cam.targetTx || cam.ty !== cam.targetTy;
+		cam.zoom = cam.targetZoom;
+		cam.tx = cam.targetTx;
+		cam.ty = cam.targetTy;
+		return changed;
+	}
+	const ease = 0.24;
+	cam.zoom += dz * ease;
+	cam.tx += dx * ease;
+	cam.ty += dy * ease;
+	return true;
+}
+
 function redrawFrame() {
-	renderer.draw(state.nodes, state.picked, state.hover, state.clock, state.edges, state.podById, renderOptions());
+	renderer.draw(state.nodes, state.picked, state.hover, state.clock, state.edges, state.podById, renderOptions(), state.cam);
 }
 
 function updatePlayButton() {
@@ -502,7 +614,10 @@ function renderConnectionsTab(item) {
 			left.append(el("span", "vein-name", `${dir}${other.shortName}`));
 			const kindText = VEIN_KIND_LABELS[e.kind] || e.kind;
 			btn.append(left, el("span", "vein-meta", `${kindText} · ${e.label}`));
-			btn.addEventListener("click", () => inspect(other));
+			btn.addEventListener("click", () => {
+				inspect(other);
+				focusCameraOn(other);
+			});
 			list.append(btn);
 		}
 		veinsSec.append(list);
@@ -855,6 +970,7 @@ function selectContext(mode, contextId) {
 	state.activeContext[mode] = contextId;
 	state.connecting = mode === "live";
 	state.picked = null;
+	resetCamera(true);
 	renderTabs();
 	updateStateButton();
 
@@ -899,7 +1015,54 @@ function clearHover() {
 	}
 }
 
+canvas.addEventListener(
+	"wheel",
+	(e) => {
+		e.preventDefault();
+		const rect = canvas.getBoundingClientRect();
+		const sx = e.clientX - rect.left;
+		const sy = e.clientY - rect.top;
+		// Normalize delta across trackpads (pixels) and stepped mouse wheels (lines).
+		const unit = e.deltaMode === 1 ? 28 : e.deltaMode === 2 ? 320 : 1;
+		const dy = clamp(e.deltaY * unit, -220, 220);
+		const factor = Math.exp(-dy * 0.0022);
+		clearHover();
+		zoomAt(sx, sy, factor);
+	},
+	{ passive: false },
+);
+
+canvas.addEventListener("pointerdown", (e) => {
+	if (e.button !== 0 && e.button !== 1) return;
+	state.drag.active = true;
+	state.drag.moved = false;
+	state.drag.startX = e.clientX;
+	state.drag.startY = e.clientY;
+	state.drag.origTx = state.cam.targetTx;
+	state.drag.origTy = state.cam.targetTy;
+	canvas.setPointerCapture(e.pointerId);
+});
+
 canvas.addEventListener("pointermove", (e) => {
+	if (state.drag.active) {
+		const dx = e.clientX - state.drag.startX;
+		const dy = e.clientY - state.drag.startY;
+		if (!state.drag.moved && Math.hypot(dx, dy) > 5) {
+			state.drag.moved = true;
+			clearHover();
+			canvas.classList.add("panning");
+		}
+		if (state.drag.moved) {
+			state.cam.targetTx = state.drag.origTx + dx;
+			state.cam.targetTy = state.drag.origTy + dy;
+			clampCameraTarget();
+			state.cam.tx = state.cam.targetTx;
+			state.cam.ty = state.cam.targetTy;
+			updateZoomPill();
+			redrawFrame();
+		}
+		return;
+	}
 	if (e.pointerType === "touch") return;
 	const hit = renderer.hitTest(state.nodes, e.clientX, e.clientY);
 	state.hover = hit;
@@ -933,8 +1096,25 @@ canvas.addEventListener("pointermove", (e) => {
 	}
 });
 
-canvas.addEventListener("pointerleave", clearHover);
+function endDrag(e) {
+	if (!state.drag.active) return;
+	state.drag.active = false;
+	canvas.classList.remove("panning");
+	if (e && canvas.hasPointerCapture(e.pointerId)) {
+		canvas.releasePointerCapture(e.pointerId);
+	}
+}
+
+canvas.addEventListener("pointerup", endDrag);
+canvas.addEventListener("pointercancel", endDrag);
+canvas.addEventListener("pointerleave", () => {
+	if (!state.drag.active) clearHover();
+});
 canvas.addEventListener("click", (e) => {
+	if (state.drag.moved) {
+		state.drag.moved = false;
+		return;
+	}
 	const hit = renderer.hitTest(state.nodes, e.clientX, e.clientY);
 	clearHover();
 	if (hit) inspect(hit);
@@ -946,6 +1126,8 @@ canvas.addEventListener("dblclick", (e) => {
 		setDrawerOpen(true);
 	}
 });
+
+$("zoom-pill").addEventListener("click", () => resetCamera(false));
 
 $("prev").addEventListener("click", () => {
 	if (!state.picked) return;
@@ -1006,6 +1188,13 @@ document.addEventListener("keydown", (e) => {
 		e.preventDefault();
 		setDrawerOpen(!state.drawerOpen);
 	}
+	if (e.key === "0" && !e.metaKey && !e.ctrlKey && !e.altKey) resetCamera(false);
+	if ((e.key === "+" || e.key === "=") && !e.metaKey && !e.ctrlKey && !e.altKey) {
+		zoomAt(renderer.width * 0.5, renderer.height * 0.5, 1.28);
+	}
+	if (e.key === "-" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+		zoomAt(renderer.width * 0.5, renderer.height * 0.5, 1 / 1.28);
+	}
 	if (e.key === "n" && !e.metaKey && !e.ctrlKey && !e.altKey) $("alerts").click();
 	if (e.key === "f" && !e.metaKey && !e.ctrlKey && !e.altKey) $("expand").click();
 	if (e.code === "Space" && e.target.tagName !== "BUTTON") {
@@ -1015,6 +1204,10 @@ document.addEventListener("keydown", (e) => {
 });
 
 function tick(ts) {
+	const camMoved = stepCamera();
+	if (camMoved && !document.hidden && state.nodes.length > 0) {
+		redrawFrame();
+	}
 	if (ts - state.lastFrame > 31) {
 		if (state.playing && !document.hidden && state.nodes.length > 0) {
 			state.clock += Math.min(0.08, (ts - state.lastFrame) / 1000);
@@ -1027,6 +1220,7 @@ function tick(ts) {
 
 new ResizeObserver(() => {
 	if (state.nodes.length > 0 && renderer.rebuildBackdrop(state.nodes, state.mode === "live")) {
+		clampCameraTarget();
 		redrawFrame();
 	}
 }).observe(canvas);
