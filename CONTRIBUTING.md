@@ -30,4 +30,10 @@ Write docs and commit messages so a tired engineer understands them on the first
 
 ## Pre-push check
 
-Before pushing a feature or doc change, run a fresh review against `git diff main` to remove unnecessary comments, prune duplicate prose, and verify that `go vet ./...`, `go test -race ./...`, `go build -o culture .`, and `node --check web/static/layout.js web/static/renderer.js web/static/app.js` all pass.
+Turn on the pre-push hook once per clone.
+
+	git config core.hooksPath .githooks
+
+The hook and Continuous Integration both run `tools/check.sh`. It needs Node.js. Along with the Go checks, it runs [deadcode](https://pkg.go.dev/golang.org/x/tools/cmd/deadcode) to find functions that nothing calls.
+
+Before you push a feature or doc change, also run a fresh review against `git diff main` to remove unnecessary comments and prune duplicate prose.
