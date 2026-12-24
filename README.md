@@ -6,6 +6,14 @@ Culture puts Kubernetes under the microscope.
 
 Each node appears as a translucent wine membrane. Each active pod floats inside its parent membrane as a biconcave red disc. Amber diamonds mark failing workloads, dashed ivory rings mark starting workloads, and open ivory brackets mark the current selection.
 
+## Optical zoom and inspector views
+
+![Culture zoomed to 2.5x magnification showing sharp pod corpuscles, amber failure diamond, capillary veins, and memory sub-labels](docs/screenshot-zoom.png)
+
+![Culture with the Connections drawer open showing capillary veins and attached Ingress, Service, and ConfigMap resources](docs/screenshot-drawer.png)
+
+![Culture with the Live telemetry tab open showing rolling processor and memory sparklines and recent Kubernetes events](docs/screenshot-telemetry.png)
+
 ## Features
 
 - Connects to live Kubernetes clusters through `kubectl`, supporting multiple kubeconfig contexts and real-time updates over Server-Sent Events.
