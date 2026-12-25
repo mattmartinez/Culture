@@ -1,4 +1,4 @@
-import { arrangePods, layoutNodes } from "./layout.js";
+import { LABEL_TOP, labelFont } from "./layout.js";
 
 const { sin, cos, hypot, abs, min, max, sqrt, PI } = Math;
 const TAU = 2 * PI;
@@ -77,6 +77,9 @@ function radialGrad(c, x, y, r, stops) {
 export function membraneShape(a, p) {
 	return 1 + 0.02 * sin(3 * a + p) + 0.015 * cos(5 * a + p) + 0.005 * sin(11 * a + p * 2) + 0.003 * sin(17 * a - p);
 }
+
+// Past this many nodes, labels would cover the cells, so only the ones that matter stay.
+const MAX_LABELED_NODES = 12;
 
 // High-resolution 960x960 procedural membrane skin so deep optical zoom stays razor sharp.
 const MEMBRANE_TILE = 960;
@@ -293,7 +296,6 @@ export class MicroscopeRenderer {
 		this.small = false;
 		this.deepField = null;
 		this.specks = [];
-		this.ready = false;
 	}
 
 	getSkin(index) {
@@ -310,23 +312,28 @@ export class MicroscopeRenderer {
 		return [wx * cam.zoom + cam.tx, wy * cam.zoom + cam.ty];
 	}
 
-	rebuildBackdrop(nodes, groupByNamespace = false) {
+	// Matches the canvas to its place on the page. The backdrop takes long to paint without a GPU,
+	// so it is painted again only when the size changes. Returns false while the canvas is not visible.
+	fit() {
 		const W = this.canvas.clientWidth;
 		const H = this.canvas.clientHeight;
 		if (!W || !H) return false;
+		const dpr = min(2.5, max(1.5, window.devicePixelRatio || 1), 3000 / W);
+		if (W === this.width && H === this.height && dpr === this.dpr) return true;
 
 		this.width = W;
 		this.height = H;
-		this.dpr = min(2.5, max(1.5, window.devicePixelRatio || 1), 3000 / W);
+		this.dpr = dpr;
 		this.small = W <= 600;
+		this.scale = min(W / (this.small ? 500 : 1000), H / 500);
+		this.canvas.width = Math.round(W * dpr);
+		this.canvas.height = Math.round(H * dpr);
+		this.paintBackdrop();
+		return true;
+	}
 
-		const { scale } = layoutNodes(nodes, W, H, this.small);
-		this.scale = scale;
-
-		this.canvas.width = Math.round(W * this.dpr);
-		this.canvas.height = Math.round(H * this.dpr);
-
-		// Deep field canvas (ambient glow, bokeh silhouettes, static red dust) rendered with subtle parallax on zoom.
+	paintBackdrop() {
+		const { width: W, height: H, scale } = this;
 		const tmp = document.createElement("canvas");
 		tmp.width = this.canvas.width;
 		tmp.height = this.canvas.height;
@@ -371,20 +378,16 @@ export class MicroscopeRenderer {
 				depth: 0.35 + rand() * 0.9, // Multi-depth parallax for expanding-universe feel.
 			});
 		}
-
-		for (const n of nodes) {
-			arrangePods(n, groupByNamespace);
-			this.getSkin(n.skinIndex);
-		}
-
 		this.deepField = tmp;
-		this.ready = true;
-		return true;
 	}
 
 	paintPod(c, p, x, y, r, t, alpha = 1) {
 		const theta = p.rot + 0.31 * sin(p.phase + t * 0.36);
 		const a = t + p.phase;
+		if (p.mode === 3) {
+			alpha *= 0.3;
+			strokeArc(c, x, y, r * 1.04, "rgba(255,120,124,0.55)", clamp(r * 0.05, 0.9, 1.8), 0, TAU);
+		}
 		const tilt = p.mode ? 0.93 : 0.56 + 0.41 * p.tilt + 0.06 * sin(t * 0.51 + p.phase);
 
 		c.save();
@@ -561,7 +564,7 @@ export class MicroscopeRenderer {
 	}
 
 	draw(nodes, picked, hover, clock, edges = [], podById = new Map(), options = {}, cam = { zoom: 1, tx: 0, ty: 0 }) {
-		if (!this.ready || !this.deepField) return;
+		if (!this.deepField) return;
 		const g = this.ctx;
 		const W = this.width;
 		const H = this.height;
@@ -670,7 +673,7 @@ export class MicroscopeRenderer {
 				disk(g, gx, gy, (0.66 + 0.47 * sin(j + clock)) * max(0.75, S) * clamp(sqrt(zoom), 0.9, 1.9), "#ff8381");
 			}
 
-			if (!n.ready && !n.virtualGroup) {
+			if (n.trouble) {
 				g.setLineDash([5, 5]);
 				strokeArc(g, n.sx, n.sy, n.sr * 1.03, "#ffad50aa", 1.5);
 				g.setLineDash([]);
@@ -745,29 +748,33 @@ export class MicroscopeRenderer {
 		}
 
 		// 8. Spatial node tags rendered crisp in screen space.
-		const f = clamp(W * 0.012, 10.2, 20);
+		const f = labelFont(W, H);
 		g.font = `${f}px "OpenMono Kinky", monospace`;
 		g.textBaseline = "middle";
-		g.textAlign = "center";
+		g.textAlign = "left";
 
 		for (const n of nodes) {
 			const ph = (n.skinIndex % 10) * 1.13;
 			const active = (picked?.node || picked) === n;
 			const over = (hover?.node || hover) === n;
-			const label = n.name;
-			const tw = g.measureText(label).width;
+			const trouble = n.trouble ? ` ${n.trouble}` : "";
+			const nameWidth = g.measureText(n.name).width;
+			const tw = nameWidth + g.measureText(trouble).width;
 			const h = f * 1.82;
 			const w = tw + f * 1.6;
 			const [rawLx, rawLy] = this.worldToScreen(n.tx, n.ty, cam);
 
 			// Hide off-screen node tags only if the whole membrane is completely outside view.
-			if (n.sx + n.sr * 1.2 < 0 || n.sx - n.sr * 1.2 > W || n.sy + n.sr * 1.2 < 0 || n.sy - n.sr * 1.2 > H) {
+			const outside = n.sx + n.sr * 1.2 < 0 || n.sx - n.sr * 1.2 > W || n.sy + n.sr * 1.2 < 0 || n.sy - n.sr * 1.2 > H;
+			const tooCrowded = nodes.length > MAX_LABELED_NODES && n.sr * 2 < w;
+			const matters = active || over || n.trouble || n.pods.some((p) => p.mode === 2);
+			if (outside || (tooCrowded && !matters)) {
 				n.hit = null;
 				continue;
 			}
 
 			const lx = clamp(rawLx, w * 0.5 + 6, W - w * 0.5 - 6);
-			const ly = clamp(rawLy, h * 0.5 + 4, H - h * 0.5 - 3);
+			const ly = clamp(rawLy, h * 0.5 + f * LABEL_TOP, H - h * 0.5 - 3);
 			const a = Math.atan2(ly - n.sy, lx - n.sx);
 			const rx = n.sx + n.sr * cos(a) * membraneShape(a, ph);
 			const ry = n.sy + n.sr * sin(a) * membraneShape(a, ph);
@@ -785,7 +792,9 @@ export class MicroscopeRenderer {
 			g.stroke();
 
 			g.fillStyle = active || over ? "#fff8ef" : "#f3d1ce";
-			g.fillText(label, lx, ly + 0.035 * f);
+			g.fillText(n.name, lx - tw / 2, ly + 0.035 * f);
+			g.fillStyle = active || over ? "#fff1ce" : "#ffbf75";
+			g.fillText(trouble, lx - tw / 2 + nameWidth, ly + 0.035 * f);
 			n.hit = [lx, ly, w, h];
 		}
 	}

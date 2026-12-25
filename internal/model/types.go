@@ -1,14 +1,20 @@
 package model
 
-import "time"
+import (
+	"cmp"
+	"math"
+	"slices"
+	"time"
+)
 
-// PodMode matches Culture's three visual health states.
+// PodMode matches Culture's four visual health states.
 type PodMode int
 
 const (
-	PodModeReady    PodMode = 0
-	PodModeStarting PodMode = 1
-	PodModeFailing  PodMode = 2
+	PodModeReady       PodMode = 0
+	PodModeStarting    PodMode = 1
+	PodModeFailing     PodMode = 2
+	PodModeTerminating PodMode = 3
 )
 
 // ContextInfo describes a selectable cluster context.
@@ -16,21 +22,34 @@ type ContextInfo struct {
 	ID      string `json:"id"`
 	Label   string `json:"label"`
 	Cluster string `json:"cluster"`
+	Server  string `json:"-"` // Tells apart two clusters that share a context name.
 	Current bool   `json:"current,omitempty"`
 }
 
 // ContainerInfo summarizes one container inside a pod spec and status.
 type ContainerInfo struct {
-	Name            string  `json:"name"`
-	Image           string  `json:"image"`
-	Ready           bool    `json:"ready"`
-	State           string  `json:"state"`
-	Restarts        int     `json:"restarts"`
-	Ports           []int   `json:"ports,omitempty"`
-	CPURequestMilli *int64  `json:"cpuRequestMilli,omitempty"`
-	CPULimitMilli   *int64  `json:"cpuLimitMilli,omitempty"`
-	MemRequestBytes *int64  `json:"memRequestBytes,omitempty"`
-	MemLimitBytes   *int64  `json:"memLimitBytes,omitempty"`
+	Name            string    `json:"name"`
+	Image           string    `json:"image"`
+	Setup           bool      `json:"setup,omitempty"` // Must finish before the other containers start.
+	Ready           bool      `json:"ready"`
+	State           string    `json:"state"`
+	Restarts        int       `json:"restarts"`
+	StartedAt       time.Time `json:"startedAt,omitzero"`   // Set while the container runs.
+	LastRun         *RunEnd   `json:"lastRun,omitempty"`    // How the newest run ended, when none is in progress.
+	EarlierRun      *RunEnd   `json:"earlierRun,omitempty"` // How the run before the newest one ended.
+	Ports           []int     `json:"ports,omitempty"`
+	CPURequestMilli *int64    `json:"cpuRequestMilli,omitempty"`
+	CPULimitMilli   *int64    `json:"cpuLimitMilli,omitempty"`
+	MemRequestBytes *int64    `json:"memRequestBytes,omitempty"`
+	MemLimitBytes   *int64    `json:"memLimitBytes,omitempty"`
+}
+
+// RunEnd describes how one run of a container ended.
+type RunEnd struct {
+	Reason    string    `json:"reason,omitempty"` // OOMKilled, Error, Completed, or Unknown after a node failure.
+	ExitCode  int       `json:"exitCode"`
+	StartedAt time.Time `json:"startedAt,omitzero"`
+	EndedAt   time.Time `json:"endedAt,omitzero"`
 }
 
 // VolumeRef describes a mounted volume attached to a pod.
@@ -67,7 +86,6 @@ type CertRef struct {
 
 // TopologyEdge connects two related pods with a verified cluster relationship.
 type TopologyEdge struct {
-	ID        string `json:"id"`
 	FromPodID string `json:"fromPodId"`
 	ToPodID   string `json:"toPodId"`
 	Kind      string `json:"kind"` // ingress, loadbalancer, tls, storage, service, sibling
@@ -91,10 +109,12 @@ type PodInfo struct {
 	MemRequestBytes *int64          `json:"memRequestBytes,omitempty"`
 	MemLimitBytes   *int64          `json:"memLimitBytes,omitempty"`
 	Restarts        int             `json:"restarts"`
-	AgeSec          int64           `json:"ageSec"`
+	LastRestartAt   time.Time       `json:"lastRestartAt,omitzero"`
+	CreatedAt       time.Time       `json:"createdAt,omitzero"`
 	PodIP           string          `json:"podIp,omitempty"`
 	OwnerKind       string          `json:"ownerKind,omitempty"`
 	OwnerName       string          `json:"ownerName,omitempty"`
+	Revision        string          `json:"revision,omitempty"` // Changes when the owner gets a new version.
 	QoSClass        string          `json:"qosClass,omitempty"`
 	ReadyContainers int             `json:"readyContainers"`
 	ContainerCount  int             `json:"containerCount"`
@@ -116,9 +136,10 @@ type NodeInfo struct {
 	Name           string    `json:"name"`
 	Ready          bool      `json:"ready"`
 	Status         string    `json:"status"`
+	Warnings       []string  `json:"warnings,omitempty"` // DiskPressure, MemoryPressure, PIDPressure, NetworkUnavailable
 	KubeletVersion string    `json:"kubeletVersion,omitempty"`
 	Roles          []string  `json:"roles,omitempty"`
-	AgeSec         int64     `json:"ageSec,omitempty"`
+	CreatedAt      time.Time `json:"createdAt,omitzero"`
 	CPUPercent     *int      `json:"cpuPercent"`
 	MemPercent     *int      `json:"memPercent"`
 	AllocCPUMilli  *int64    `json:"allocCpuMilli,omitempty"`
@@ -135,21 +156,54 @@ type NodeInfo struct {
 	Pods           []PodInfo `json:"pods"`
 }
 
+// MissingSource names a resource that Culture could not read, and why.
+type MissingSource struct {
+	Source string `json:"source"`
+	Reason string `json:"reason"`
+}
+
 // ClusterSnapshot is the complete state of one cluster at a point in time.
+// Its pod counts leave out terminating pods.
 type ClusterSnapshot struct {
-	Source        string         `json:"source"` // "live" or "simulation"
-	ContextID     string         `json:"contextId"`
-	ClusterName   string         `json:"clusterName"`
-	Distro        string         `json:"distro,omitempty"`
-	NodeCount     int            `json:"nodeCount"`
-	PodsReady     int            `json:"podsReady"`
-	PodsTotal     int            `json:"podsTotal"`
-	NotReadyCount int            `json:"notReadyCount"`
-	MetricsReady  bool           `json:"metricsReady"`
-	Error         string         `json:"error,omitempty"`
-	UpdatedAt     time.Time      `json:"updatedAt"`
-	Nodes         []NodeInfo     `json:"nodes"`
-	Edges         []TopologyEdge `json:"edges,omitempty"`
+	Source        string          `json:"source"` // "live" or "simulation"
+	ContextID     string          `json:"contextId"`
+	ClusterName   string          `json:"clusterName"`
+	Distro        string          `json:"distro,omitempty"`
+	NodeCount     int             `json:"nodeCount"`
+	PodsReady     int             `json:"podsReady"`
+	PodsTotal     int             `json:"podsTotal"`
+	NotReadyCount int             `json:"notReadyCount"`
+	MetricsReady  bool            `json:"metricsReady"`
+	Missing       []MissingSource `json:"missing,omitempty"`
+	UpdatedAt     time.Time       `json:"updatedAt"`
+	MarkCount     int             `json:"markCount,omitempty"` // Grows with every new mark in the recording.
+	Nodes         []NodeInfo      `json:"nodes"`
+	Edges         []TopologyEdge  `json:"edges,omitempty"`
+}
+
+// Sort puts the nodes with the most pods first, and the pods that wait for a node last.
+func (s *ClusterSnapshot) Sort() {
+	for _, n := range s.Nodes {
+		slices.SortFunc(n.Pods, func(a, b PodInfo) int { return cmp.Or(cmp.Compare(a.NS, b.NS), cmp.Compare(a.Name, b.Name)) })
+	}
+	slices.SortFunc(s.Nodes, func(a, b NodeInfo) int {
+		if a.VirtualGroup != b.VirtualGroup {
+			if a.VirtualGroup {
+				return 1
+			}
+			return -1
+		}
+		return cmp.Or(cmp.Compare(b.PodsTotal, a.PodsTotal), cmp.Compare(a.Name, b.Name))
+	})
+}
+
+// Percent returns nil when either number is unknown.
+func Percent(used, total *int64) *int {
+	if used == nil || total == nil || *total <= 0 {
+		return nil
+	}
+	pct := min(100, int(math.Round(float64(*used)/float64(*total)*100)))
+	return &pct
 }
 
 // EventInfo describes a recent Kubernetes Event for a pod or node.
@@ -166,10 +220,25 @@ type EventsPayload struct {
 	Events []EventInfo `json:"events"`
 }
 
-// LogsPayload wraps fetched container log lines.
-type LogsPayload struct {
-	Container string   `json:"container"`
-	Lines     []string `json:"lines"`
+// LogQuery selects one part of a container's log.
+type LogQuery struct {
+	Namespace string
+	Pod       string
+	Container string
+	Earlier   bool // Read the run before the newest one.
+	FromStart bool // Read the first lines instead of the last ones.
+}
+
+// LogLine is one line of a container log. At is when the container printed it.
+type LogLine struct {
+	At   time.Time `json:"at,omitzero"`
+	Text string    `json:"text"`
+}
+
+// LogPart holds up to a fixed number of log lines.
+type LogPart struct {
+	Lines []LogLine `json:"lines"`
+	Cut   bool      `json:"cut"` // The log has more lines than these.
 }
 
 // BootstrapPayload is returned by /api/contexts on startup.
@@ -178,4 +247,42 @@ type BootstrapPayload struct {
 	Live        []ContextInfo `json:"live"`
 	Simulation  []ContextInfo `json:"simulation"`
 	LiveError   string        `json:"liveError,omitempty"`
+	RefreshSec  float64       `json:"refreshSec"` // A live update arrives at least this often.
+	Records     bool          `json:"records"`    // Live clusters have a timeline.
+}
+
+// Mark is one notable moment in the recording of a cluster.
+type Mark struct {
+	At   time.Time `json:"at"`
+	Kind string    `json:"kind"`         // One of the Mark constants.
+	ID   string    `json:"id,omitempty"` // The pod or node to select.
+	Name string    `json:"name,omitempty"`
+	Text string    `json:"text"`
+}
+
+const (
+	MarkRestart = "restart" // A container started again.
+	MarkFailure = "failure" // A pod began to fail.
+	MarkNode    = "node"    // A node is in trouble.
+	MarkContact = "contact" // The cluster stopped answering.
+	MarkRollout = "rollout" // A workload got a new version.
+	MarkOther   = "other"   // Something recovered, appeared, or left.
+)
+
+// Span is a stretch of time without gaps.
+type Span struct {
+	From time.Time `json:"from"`
+	To   time.Time `json:"to"`
+}
+
+// Timeline tells what the recording of a cluster holds.
+type Timeline struct {
+	Spans []Span `json:"spans"`
+	Marks []Mark `json:"marks"`
+}
+
+// Problem tells why there is no new snapshot, and how old the last one is.
+type Problem struct {
+	Error  string   `json:"error"`
+	AgeSec *float64 `json:"ageSec,omitempty"`
 }

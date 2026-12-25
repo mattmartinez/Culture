@@ -4,6 +4,7 @@
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width,initial-scale=1">
 	<title>CULTURE · Kubernetes under the microscope</title>
+	<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 42 56'%3E%3Cpath fill='%23fa2241' d='M19 3Q21 -1 23 3L38 28a20 20 0 1 1-34 0Z'/%3E%3Cg fill='%23090507'%3E%3Ccircle cx='16.5' cy='34' r='5.5'/%3E%3Ccircle cx='25' cy='25' r='3'/%3E%3Ccircle cx='28' cy='39' r='3.6'/%3E%3C/g%3E%3C/svg%3E">
 	<link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -54,10 +55,42 @@
 			<canvas id="scope" aria-label="Kubernetes node membranes containing pod cells. Scroll to zoom, drag to pan, and use arrow keys to inspect pods." tabindex="0"></canvas>
 			<button id="zoom-pill" type="button" hidden title="Reset zoom and pan (0)">1.0×</button>
 			<div id="tooltip" hidden></div>
-			<div id="banner" hidden role="status"></div>
+			<div id="banner" hidden></div>
 		</div>
 
 		<footer>
+			<section id="timeline" class="timeline" hidden aria-label="Cluster recording timeline">
+				<div class="timeline-head">
+					<button id="tl-summary" type="button" class="tl-summary" hidden></button>
+					<span id="tl-note" class="tl-note"></span>
+					<div class="tl-right">
+						<div id="tl-ranges" class="tl-ranges"></div>
+						<button id="tl-speed" type="button" class="tl-chip" hidden title="Change playback speed">60×</button>
+						<button id="tl-live" type="button" class="tl-live" hidden title="Return to live cluster (Esc)">Back to live</button>
+					</div>
+				</div>
+				<div class="timeline-row">
+					<div class="tl-controls">
+						<button id="tl-play" type="button" class="tl-btn" title="Play back recording" aria-label="Play back recording"></button>
+						<button id="tl-prev" type="button" class="tl-btn" title="Previous change ([)" aria-label="Previous change">
+							<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M10.5 3 5.5 8l5 5"/></svg>
+						</button>
+						<button id="tl-next" type="button" class="tl-btn" title="Next change (])" aria-label="Next change">
+							<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m5.5 3 5 5-5 5"/></svg>
+						</button>
+					</div>
+					<span id="tl-start" class="tl-edge"></span>
+					<div id="tl-track" class="tl-track" role="slider" tabindex="0" aria-label="Recording time" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">
+						<div class="tl-rail"></div>
+						<div id="tl-spans" class="tl-spans"></div>
+						<div id="tl-marks" class="tl-marks"></div>
+						<div id="tl-head" class="tl-head"></div>
+						<div id="tl-tip" class="tl-tip" hidden></div>
+					</div>
+					<span id="tl-end" class="tl-edge"></span>
+				</div>
+			</section>
+
 			<div class="legend">
 				<span class="key"><i></i>Ready</span>
 				<span class="key"><i class="pending"></i>Starting</span>
@@ -79,7 +112,7 @@
 				<div id="drawer-body" class="drawer-body"></div>
 			</section>
 
-			<div class="inspect" aria-live="polite">
+			<div class="inspect">
 				<canvas id="portrait" width="144" height="144"></canvas>
 				<div class="identity">
 					<div id="path"></div>
@@ -109,6 +142,7 @@
 				</div>
 			</div>
 		</footer>
+		<p id="announce" class="spoken" role="status"></p>
 	</div>
 </main>
 <script type="module" src="/app.js"></script>

@@ -98,58 +98,150 @@ export function hashUnit(str, salt = 0) {
 	return h / 4294967296;
 }
 
-// Compute organic membrane positions and non-overlapping label positions for any number of nodes.
-export function layoutNodes(nodes, width, height, small) {
-	const vw = small ? 500 : 1000;
-	const vh = 500;
-	const scale = min(width / vw, height / vh);
-	const ox = (width - scale * vw) / 2;
-	const oy = (height - scale * vh) / 2;
+// The font size of node labels, in pixels, for one canvas size.
+export const labelFont = (width, height) => max(10.2, min(20, width * 0.012, height * 0.038));
+// The canvas starts behind the line of counts, so labels keep this many font sizes of distance from its top.
+export const LABEL_TOP = 0.8;
 
-	const count = nodes.length;
-	if (count === 0) {
-		return { scale, ox, oy };
-	}
+// Keeps every node and pod where it was, so an update moves only what changed.
+export class Places {
+	#slots = new Map();
+	#spots = new Map();
+	#packed = new Map();
+	#packedFor = "";
 
-	const preset = (small ? PRESETS_MOBILE : PRESETS_WIDE)[count];
-	if (preset) {
-		for (let i = 0; i < count; i++) {
-			const [x, y, r, lx, ly] = preset[i];
-			const n = nodes[i];
-			n.x = ox + x * scale;
-			n.y = oy + y * scale;
-			n.r = r * scale;
-			n.tx = ox + lx * scale;
-			n.ty = oy + ly * scale;
+	// Gives each node a slot and each pod a spot. New nodes fill the slots that other nodes left.
+	settle(nodes, groupByNamespace) {
+		const taken = new Set();
+		const claim = (node, slot) => {
+			taken.add(slot);
+			this.#slots.set(node.id, slot);
+			node.slot = slot;
+			node.skinIndex = slot;
+		};
+		const newcomers = [];
+		for (const node of nodes) {
+			const slot = this.#slots.get(node.id);
+			if (slot === undefined || taken.has(slot)) newcomers.push(node);
+			else claim(node, slot);
 		}
-		return { scale, ox, oy };
+		let free = 0;
+		for (const node of newcomers) {
+			while (taken.has(free)) free++;
+			claim(node, free);
+		}
+		for (const node of nodes) this.#settlePods(node, groupByNamespace);
+		this.#forget(nodes);
 	}
 
-	// General N-node organic membrane packing (8+ nodes) preserving dark channels between cells.
+	// Sets the screen position of every node and label for one canvas size.
+	layoutNodes(nodes, width, height, small) {
+		const vw = small ? 500 : 1000;
+		const vh = 500;
+		const scale = min(width / vw, height / vh);
+		const ox = (width - scale * vw) / 2;
+		const oy = (height - scale * vh) / 2;
+		const canvas = { left: -ox / scale, right: vw + ox / scale, top: -oy / scale, bottom: vh + oy / scale };
+
+		const real = nodes.filter((n) => !n.virtualGroup).sort((a, b) => a.slot - b.slot);
+		const waiting = real.length > 0 ? nodes.filter((n) => n.virtualGroup) : [];
+		const cells = real.length > 0 ? real : nodes;
+		for (const node of nodes) node.labelSize = labelSize(node, labelFont(width, height) / scale);
+		const preset = (small ? PRESETS_MOBILE : PRESETS_WIDE)[cells.length];
+		const items = preset
+			? cells.map((node, i) => {
+					const [x, y, r, lx, ly] = preset[i];
+					return { node, x, y, r, label: { x: lx, y: ly, ...node.labelSize } };
+				})
+			: this.#pack(cells, vw, vh, small);
+		if (!preset || !labelsFit(items, canvas)) placeLabels(items, canvas);
+		for (const node of waiting) {
+			const spot = roomiestCell(items, vw, vh);
+			items.push({ node, ...spot });
+			items.at(-1).label = placeLabel(items.at(-1), items, canvas);
+		}
+
+		for (const it of items) {
+			it.node.x = ox + it.x * scale;
+			it.node.y = oy + it.y * scale;
+			it.node.r = it.r * scale;
+			it.node.tx = ox + it.label.x * scale;
+			it.node.ty = oy + it.label.y * scale;
+		}
+	}
+
+	#settlePods(node, groupByNamespace) {
+		const spotKey = (p) => `${node.id}|${p.id}`;
+		const grouped = groupByNamespace && node.pods.length > 2;
+		sizePods(node.pods, grouped);
+
+		const known = node.pods.filter((p) => this.#spots.has(spotKey(p)));
+		if (known.length === 0) {
+			if (grouped) scatterByNamespace(node.pods);
+			else scatter(node.pods, node.slot);
+		} else {
+			for (const p of known) [p.x, p.y] = this.#spots.get(spotKey(p));
+			const settled = [...known];
+			for (const p of node.pods) {
+				if (settled.includes(p)) continue;
+				[p.x, p.y] = roomiestSpot(p, settled);
+				settled.push(p);
+			}
+			separate(node.pods);
+		}
+		for (const p of node.pods) {
+			this.#spots.delete(spotKey(p));
+			this.#spots.set(spotKey(p), [p.x, p.y]);
+		}
+	}
+
+	// Pods that left keep their spot for a while, because playback can bring them back.
+	#forget(nodes) {
+		const pods = nodes.reduce((sum, n) => sum + n.pods.length, 0);
+		for (const key of this.#spots.keys()) {
+			if (this.#spots.size <= pods * 4 + 2000) break;
+			this.#spots.delete(key);
+		}
+	}
+
+	#pack(nodes, vw, vh, small) {
+		if (this.#packedFor !== String(small)) {
+			this.#packed.clear();
+			this.#packedFor = String(small);
+		}
+		const before = this.#packed;
+		const items = nodes.map((node) => {
+			const old = before.get(node.id);
+			const count = max(node.pods.length, 3);
+			const sizeChanged = !old || count > old.count * 1.5 || count * 1.5 < old.count;
+			return { ...old, node, count: sizeChanged ? count : old.count, sizeChanged };
+		});
+		if (items.length !== before.size || items.some((it) => it.sizeChanged)) {
+			relax(items, vw, vh, small);
+			before.clear();
+			for (const it of items) before.set(it.node.id, it);
+		}
+		return fitToField(items, vw, vh, small);
+	}
+}
+
+// Pack any number of membranes around the first one and preserve dark channels between them.
+// Membranes that already have a position start from it, so they barely move.
+function relax(items, vw, vh, small) {
 	const cx = vw * (small ? 0.5 : 0.485);
 	const cy = vh * 0.5;
 	const aspectX = small ? 1.0 : 1.85;
-
-	const items = nodes.map((n, i) => {
-		const weight = sqrt(max(n.pods.length, 3));
-		return { node: n, i, weight, x: cx, y: cy, r: weight * 24 };
+	const maxWeight = max(...items.map((it) => sqrt(it.count)));
+	const golden = 2.399963229728653;
+	items.forEach((it, i) => {
+		it.r = 26 + (sqrt(it.count) / maxWeight) * 58;
+		if (it.x !== undefined) return;
+		const angle = i * golden + 0.55;
+		const dist = i === 0 ? 0 : items[0].r + it.r + 22 + sqrt(i) * 28;
+		it.x = cx + cos(angle) * dist * (aspectX * 0.62);
+		it.y = cy + sin(angle) * dist * 0.72;
 	});
 
-	const maxWeight = max(...items.map((it) => it.weight), 1);
-	for (const it of items) {
-		it.r = 26 + (it.weight / maxWeight) * 58;
-	}
-
-	// Golden-angle spiral seed centered on the largest node.
-	const golden = 2.399963229728653;
-	for (let i = 1; i < items.length; i++) {
-		const angle = i * golden + 0.55;
-		const dist = items[0].r + items[i].r + 22 + sqrt(i) * 28;
-		items[i].x = cx + cos(angle) * dist * (aspectX * 0.62);
-		items[i].y = cy + sin(angle) * dist * 0.72;
-	}
-
-	// Iterative repulsion with early centering, followed by pure separation passes to guarantee dark channels.
 	for (let iter = 0; iter < 220; iter++) {
 		const centerPull = iter < 100 ? 1 - iter / 100 : 0;
 		for (let i = 0; i < items.length; i++) {
@@ -177,195 +269,217 @@ export function layoutNodes(nodes, width, height, small) {
 			}
 		}
 	}
-
-	// Fit packed bounds into the virtual field with margin for labels.
-	let minX = Infinity;
-	let maxX = -Infinity;
-	let minY = Infinity;
-	let maxY = -Infinity;
-	for (const it of items) {
-		minX = min(minX, it.x - it.r);
-		maxX = max(maxX, it.x + it.r);
-		minY = min(minY, it.y - it.r);
-		maxY = max(maxY, it.y + it.r);
-	}
-
-	const padX = small ? 30 : 48;
-	const padY = 46;
-	const spanX = max(1, maxX - minX);
-	const spanY = max(1, maxY - minY);
-	const fit = min((vw - padX * 2) / spanX, (vh - padY * 2) / spanY);
-	const midX = (minX + maxX) / 2;
-	const midY = (minY + maxY) / 2;
-
-	for (const it of items) {
-		it.vx = vw / 2 + (it.x - midX) * fit;
-		it.vy = vh / 2 + (it.y - midY) * fit;
-		it.vr = it.r * fit;
-		it.node.x = ox + it.vx * scale;
-		it.node.y = oy + it.vy * scale;
-		it.node.r = it.vr * scale;
-	}
-
-	// Place node labels in negative space outside membranes with minimal overlap.
-	const placedLabels = [];
-	const angles = [-PI / 2, PI / 2, -PI / 3, -2 * PI / 3, PI / 3, 2 * PI / 3, 0, PI, -PI / 6, -5 * PI / 6, PI / 6, 5 * PI / 6];
-	for (const it of items) {
-		const estW = max(58, it.node.name.length * 6.4 + 18);
-		const estH = 22;
-		let bestScore = Infinity;
-		let bestX = it.vx;
-		let bestY = it.vy - it.vr - 24;
-
-		for (const ang of angles) {
-			const dist = it.vr + 22;
-			const lx = Math.max(estW / 2 + 8, Math.min(vw - estW / 2 - 8, it.vx + cos(ang) * dist));
-			const ly = Math.max(estH / 2 + 6, Math.min(vh - estH / 2 - 6, it.vy + sin(ang) * dist));
-			let score = Math.abs(sin(ang)) < 0.3 ? 12 : 0;
-
-			for (const other of items) {
-				const d = hypot(lx - other.vx, ly - other.vy);
-				const clearance = other.vr + 14;
-				if (d < clearance) {
-					score += (clearance - d) * 20;
-				}
-			}
-			for (const prev of placedLabels) {
-				const oxGap = (estW + prev.w) / 2 + 6 - Math.abs(lx - prev.x);
-				const oyGap = (estH + prev.h) / 2 + 4 - Math.abs(ly - prev.y);
-				if (oxGap > 0 && oyGap > 0) {
-					score += oxGap * oyGap * 3;
-				}
-			}
-			if (score < bestScore) {
-				bestScore = score;
-				bestX = lx;
-				bestY = ly;
-			}
-		}
-
-		placedLabels.push({ x: bestX, y: bestY, w: estW, h: estH });
-		it.node.tx = ox + bestX * scale;
-		it.node.ty = oy + bestY * scale;
-	}
-
-	return { scale, ox, oy };
 }
 
-// Allocate stable, non-overlapping relative pod coordinates inside a node membrane.
-// When groupByNamespace is true (live clusters), pods in the same namespace settle into neighboring sectors.
-export function arrangePods(node, groupByNamespace = false) {
-	const pods = node.pods;
-	const m = pods.length;
-	if (m === 0) return;
+function fitToField(items, vw, vh, small) {
+	const left = min(...items.map((it) => it.x - it.r));
+	const right = max(...items.map((it) => it.x + it.r));
+	const top = min(...items.map((it) => it.y - it.r));
+	const bottom = max(...items.map((it) => it.y + it.r));
+	const padX = small ? 30 : 48;
+	const padY = 46;
+	const fit = min((vw - padX * 2) / (right - left), (vh - padY * 2) / (bottom - top));
+	return items.map((it) => ({
+		node: it.node,
+		x: vw / 2 + (it.x - (left + right) / 2) * fit,
+		y: vh / 2 + (it.y - (top + bottom) / 2) * fit,
+		r: it.r * fit,
+	}));
+}
 
-	let minMem = Infinity;
-	let maxMem = 0;
-	for (const p of pods) {
-		if (p.memBytes != null && p.memBytes > 0) {
-			minMem = min(minMem, p.memBytes);
-			maxMem = max(maxMem, p.memBytes);
-		}
-	}
-	const hasSpread = maxMem > minMem;
+// The label font gives every letter the same width, so the text alone tells how large a label is.
+function labelSize(node, font) {
+	const text = node.trouble ? `${node.name} ${node.trouble}` : node.name;
+	return { w: (text.length * 0.605 + 1.6) * font, h: 1.82 * font };
+}
 
-	if (groupByNamespace && m > 2) {
-		// Assign each namespace an angular sector weighted by pod count so siblings cluster organically.
-		const groups = new Map();
-		for (const p of pods) {
-			if (!groups.has(p.ns)) groups.set(p.ns, []);
-			groups.get(p.ns).push(p);
-		}
-		const nsList = [...groups.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
-
-		let cursor = -PI * 0.65;
-		const targets = new Map();
-		for (const [, list] of nsList) {
-			const span = (list.length / m) * TAU;
-			const mid = cursor + span * 0.5;
-			list.forEach((p, idx) => {
-				const memNorm = p.memBytes != null && hasSpread ? (p.memBytes - minMem) / (maxMem - minMem) : p.vr;
-				const sizeBase = 0.4 + 0.34 * memNorm;
-				p.r = (sizeBase / sqrt(max(m, 3))) * (p.mode ? 1.24 : 1);
-
-				// Edge/LoadBalancer pods sit nearer the rim; central apps float closer to the middle.
-				const subAngle = list.length === 1 ? mid : cursor + ((idx + 0.5) / list.length) * span;
-				const radial = p.hasLoadBalancer ? 0.62 : 0.28 + ((idx % 3) * 0.17) + (list.length === 1 ? 0.16 : 0);
-				p.x = radial * cos(subAngle);
-				p.y = radial * sin(subAngle);
-				targets.set(p, { ax: cos(mid) * 0.46, ay: sin(mid) * 0.46 });
-			});
-			cursor += span;
-		}
-
-		for (let iter = 0; iter < 80; iter++) {
-			const pull = iter < 35 ? 0.015 * (1 - iter / 35) : 0;
-			for (let i = 0; i < m; i++) {
-				const p = pods[i];
-				if (pull > 0) {
-					const tgt = targets.get(p);
-					p.x += (tgt.ax - p.x) * pull;
-					p.y += (tgt.ay - p.y) * pull;
-				}
-				for (let j = i + 1; j < m; j++) {
-					const b = pods[j];
-					const dx = p.x - b.x;
-					const dy = p.y - b.y;
-					const d = hypot(dx, dy) || 0.01;
-					const pad = p.ns === b.ns ? 0.11 : 0.16;
-					const over = p.r + b.r + pad - d;
-					if (over > 0) {
-						const f = (over * 0.45) / d;
-						p.x += dx * f;
-						p.y += dy * f;
-						b.x -= dx * f;
-						b.y -= dy * f;
-					}
-				}
-				const lim = 0.86 - p.r;
-				const d = hypot(p.x, p.y);
-				if (d > lim && d > 0) {
-					p.x *= lim / d;
-					p.y *= lim / d;
-				}
-			}
-		}
-		return;
-	}
-
-	pods.forEach((p, i) => {
-		const memNorm = p.memBytes != null && hasSpread ? (p.memBytes - minMem) / (maxMem - minMem) : p.vr;
-		const ang = 2.399963 * i + 1.7 * node.skinIndex;
-		const rr = i === 0 ? 0.115 : sqrt((i + 0.2) / m) * 0.81;
-		p.x = rr * cos(ang);
-		p.y = rr * sin(ang);
-		const sizeBase = 0.42 + 0.37 * memNorm;
-		p.r = (sizeBase / sqrt(max(m, 3))) * (p.mode ? 1.26 : 1);
+// The curated label positions suit a tall canvas. In a short one the labels grow into each other.
+function labelsFit(items, canvas) {
+	return items.every((it, i) => {
+		const { label } = it;
+		if (label.y < canvas.top + labelMargin(label.h)) return false;
+		if (items.some((other) => other !== it && distanceToBox(other.x, other.y, label) < other.r)) return false;
+		return items.slice(i + 1).every((other) => overlap(label, other.label) === 0);
 	});
+}
 
-	for (let iter = 0; iter < 64; iter++) {
-		for (let i = 0; i < m; i++) {
-			const p = pods[i];
-			for (let j = i + 1; j < m; j++) {
-				const b = pods[j];
-				const dx = p.x - b.x;
-				const dy = p.y - b.y;
-				const d = hypot(dx, dy) || 0.01;
-				const over = p.r + b.r + 0.09 - d;
-				if (over > 0) {
-					const f = (over * 0.42) / d;
-					p.x += dx * f;
-					p.y += dy * f;
-					b.x -= dx * f;
-					b.y -= dy * f;
-				}
+// The closest that the middle of a label comes to the top of the canvas.
+const labelMargin = (labelHeight) => labelHeight * (0.5 + LABEL_TOP / 1.82);
+
+function distanceToBox(x, y, box) {
+	return hypot(max(0, Math.abs(x - box.x) - box.w / 2), max(0, Math.abs(y - box.y) - box.h / 2));
+}
+
+function overlap(a, b, gapX = 0, gapY = 0) {
+	const x = (a.w + b.w) / 2 + gapX - Math.abs(a.x - b.x);
+	const y = (a.h + b.h) / 2 + gapY - Math.abs(a.y - b.y);
+	return x > 0 && y > 0 ? x * y : 0;
+}
+
+const LABEL_ANGLES = [-PI / 2, PI / 2, -PI / 3, (-2 * PI) / 3, PI / 3, (2 * PI) / 3, 0, PI, -PI / 6, (-5 * PI) / 6, PI / 6, (5 * PI) / 6];
+
+// The second round lets the first labels make room for the later ones.
+function placeLabels(items, canvas) {
+	for (const it of items) it.label = null;
+	for (let round = 0; round < 2; round++) {
+		for (const it of items) it.label = placeLabel(it, items, canvas);
+	}
+}
+
+// Finds the emptiest place beside a membrane for its label.
+function placeLabel(it, items, canvas) {
+	const { w, h } = it.node.labelSize;
+	let best = null;
+	let bestScore = Infinity;
+	for (const angle of LABEL_ANGLES) {
+		const box = {
+			x: max(canvas.left + w / 2 + 8, min(canvas.right - w / 2 - 8, it.x + cos(angle) * (it.r + 9 + w / 2))),
+			y: max(canvas.top + labelMargin(h), min(canvas.bottom - h / 2 - 6, it.y + sin(angle) * (it.r + 9 + h / 2))),
+			w,
+			h,
+		};
+		let score = Math.abs(sin(angle)) < 0.3 ? 12 : 0;
+		for (const other of items) {
+			score += max(0, other.r + 3 - distanceToBox(other.x, other.y, box)) * 20;
+			if (other !== it && other.label) score += overlap(box, other.label, 6, 4) * 3;
+		}
+		if (score < bestScore) {
+			bestScore = score;
+			best = box;
+		}
+	}
+	return best;
+}
+
+// Pods that wait for a node gather in the emptiest part of the field, close to the real nodes.
+// No real node moves to make room.
+function roomiestCell(items, vw, vh) {
+	let best = { x: vw / 2, y: vh / 2, r: 0 };
+	let bestScore = -Infinity;
+	for (let x = 30; x <= vw - 30; x += 10) {
+		for (let y = 40; y <= vh - 40; y += 10) {
+			let room = min(x, vw - x, y - 38, vh - y - 10, 70);
+			for (const it of items) {
+				room = min(room, hypot(x - it.x, y - it.y) - it.r, distanceToBox(x, y, it.label));
 			}
-			const lim = 0.897 - p.r;
-			const d = hypot(p.x, p.y);
-			if (d > lim && d > 0) {
-				p.x *= lim / d;
-				p.y *= lim / d;
+			const score = room - hypot(x - vw / 2, 2 * y - vh) * 0.01;
+			if (score > bestScore) {
+				bestScore = score;
+				best = { x, y, r: room };
 			}
 		}
 	}
+	return { ...best, r: max(18, best.r - 22) };
+}
+
+// More memory makes a larger disc. A pod that needs attention is larger still.
+function sizePods(pods, grouped) {
+	const used = pods.map((p) => p.memBytes).filter((v) => v > 0);
+	const low = min(...used);
+	const high = max(...used);
+	const [base, spread, alert] = grouped ? [0.4, 0.34, 1.24] : [0.42, 0.37, 1.26];
+	for (const p of pods) {
+		const share = p.memBytes != null && high > low ? (p.memBytes - low) / (high - low) : p.vr;
+		const needsAttention = p.mode === 1 || p.mode === 2;
+		p.r = ((base + spread * share) / sqrt(max(pods.length, 3))) * (needsAttention ? alert : 1);
+	}
+}
+
+function scatter(pods, slot) {
+	const m = pods.length;
+	pods.forEach((p, i) => {
+		const angle = 2.399963 * i + 1.7 * slot;
+		const dist = i === 0 ? 0.115 : sqrt((i + 0.2) / m) * 0.81;
+		p.x = dist * cos(angle);
+		p.y = dist * sin(angle);
+	});
+	for (let iter = 0; iter < 64; iter++) pushApart(pods, 0.42, 0.897, () => 0.09);
+}
+
+// Gives each namespace a sector as wide as its share of the pods, so its pods settle side by side.
+function scatterByNamespace(pods) {
+	const m = pods.length;
+	const groups = new Map();
+	for (const p of pods) {
+		if (!groups.has(p.ns)) groups.set(p.ns, []);
+		groups.get(p.ns).push(p);
+	}
+	const ordered = [...groups.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+
+	let cursor = -PI * 0.65;
+	const targets = new Map();
+	for (const [, list] of ordered) {
+		const span = (list.length / m) * TAU;
+		const mid = cursor + span * 0.5;
+		list.forEach((p, i) => {
+			const angle = list.length === 1 ? mid : cursor + ((i + 0.5) / list.length) * span;
+			const dist = p.hasLoadBalancer ? 0.62 : 0.28 + (i % 3) * 0.17 + (list.length === 1 ? 0.16 : 0);
+			p.x = dist * cos(angle);
+			p.y = dist * sin(angle);
+			targets.set(p, [cos(mid) * 0.46, sin(mid) * 0.46]);
+		});
+		cursor += span;
+	}
+
+	for (let iter = 0; iter < 80; iter++) {
+		const pull = iter < 35 ? 0.015 * (1 - iter / 35) : 0;
+		for (const p of pods) {
+			const [tx, ty] = targets.get(p);
+			p.x += (tx - p.x) * pull;
+			p.y += (ty - p.y) * pull;
+		}
+		pushApart(pods, 0.45, 0.86, (a, b) => (a.ns === b.ns ? 0.11 : 0.16));
+	}
+}
+
+function separate(pods) {
+	for (let iter = 0; iter < 60; iter++) pushApart(pods, 0.45, 0.88, () => 0.03);
+}
+
+function pushApart(pods, strength, rim, gap) {
+	for (let i = 0; i < pods.length; i++) {
+		const a = pods[i];
+		for (let j = i + 1; j < pods.length; j++) {
+			const b = pods[j];
+			const dx = a.x - b.x;
+			const dy = a.y - b.y;
+			const d = hypot(dx, dy) || 0.01;
+			const over = a.r + b.r + gap(a, b) - d;
+			if (over <= 0) continue;
+			const f = (over * strength) / d;
+			a.x += dx * f;
+			a.y += dy * f;
+			b.x -= dx * f;
+			b.y -= dy * f;
+		}
+		const lim = rim - a.r;
+		const d = hypot(a.x, a.y);
+		if (d > lim && d > 0) {
+			a.x *= lim / d;
+			a.y *= lim / d;
+		}
+	}
+}
+
+// Picks a free spot for a new pod and leans toward the pods of its own namespace.
+function roomiestSpot(pod, settled) {
+	const kin = settled.filter((p) => p.ns === pod.ns);
+	const kx = kin.reduce((sum, p) => sum + p.x, 0) / (kin.length || 1);
+	const ky = kin.reduce((sum, p) => sum + p.y, 0) / (kin.length || 1);
+	let best = [0, 0];
+	let bestScore = -Infinity;
+	for (let i = 0; i < 600; i++) {
+		const angle = i * 2.399963;
+		const dist = sqrt(i / 600) * (0.86 - pod.r);
+		const x = dist * cos(angle);
+		const y = dist * sin(angle);
+		let clear = 0.08;
+		for (const p of settled) clear = min(clear, hypot(p.x - x, p.y - y) - p.r - pod.r);
+		const score = clear - (kin.length > 0 ? 0.06 * hypot(x - kx, y - ky) : 0);
+		if (score > bestScore) {
+			bestScore = score;
+			best = [x, y];
+		}
+	}
+	return best;
 }

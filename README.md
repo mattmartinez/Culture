@@ -16,22 +16,25 @@ Each node appears as a translucent wine membrane. Each active pod floats inside 
 
 ## Features
 
-- Connects to live Kubernetes clusters through `kubectl`, supporting multiple kubeconfig contexts and real-time updates over Server-Sent Events.
+- Connects to live Kubernetes clusters through one shared read-only `kubectl proxy` per cluster, supporting multiple kubeconfig contexts and real-time updates over Server-Sent Events.
+- Records cluster snapshots and notable events to compressed local files in the background, with a timeline scrubber, change marks, gap indicators, and a one-line summary for replay.
+- Compares failing or restarted container logs against healthy runs inside the browser with WebAssembly `bloodtrail`, including pre-restart logs and exit reasons.
 - Extracts real pod relationships from Services, Ingresses, MetalLB LoadBalancers, cert-manager Certificates, and PersistentVolumeClaims, drawing curved capillary veins on selection.
-- Groups pods by namespace inside live node membranes, shows quiet workload micro-labels, and marks gateway, storage, and multi-container pods with subtle red-palette cues.
+- Groups pods by namespace inside live node membranes, keeps pod and node positions steady across updates, and marks gateway, storage, and multi-container pods with subtle red-palette cues.
 - Keeps the bottom inspector strip minimal and expands a three-tab drawer (`Connections`, `Spec`, and `Live`) for clickable vein traversal, container requests and limits, rolling processor and memory sparklines, recent Kubernetes Events, and on-demand container logs.
 - Reads node and pod resource usage from the Kubernetes Metrics Application Programming Interface when available, and displays dashes for unavailable samples.
 - Includes four simulated reference clusters (`EKS`, `K3s`, `RKE2`, and `K8s`) for demos and offline inspection.
-- Compiles into a single Go binary with no external module dependencies and embedded Anton and OpenMono Kinky fonts.
+- Compiles into a single Go binary with no external module dependencies, embedded Anton and OpenMono Kinky fonts, and embedded `bloodtrail` WebAssembly.
 
 ## Requirements
 
 - Go 1.24 or newer
 - `kubectl` configured with cluster access for live mode (optional for simulation mode)
+- Node.js 22 or newer for running browser logic tests with `tools/check.sh`
 
 ## Build and test
 
-	go test -race ./...
+	./tools/check.sh
 	go build -o culture .
 
 ## Usage
@@ -48,15 +51,19 @@ Start directly in simulation mode without cluster access.
 
 Available command-line flags are listed below.
 
-	./culture --addr 127.0.0.1:7314 --kubeconfig ~/.kube/config --context default --poll 5s
+	./culture --addr 127.0.0.1:7314 --allow-host culture.lan --kubeconfig ~/.kube/config --context default --poll 5s --record-dir ~/.local/state/culture --keep-days 7
+
+Pass `--keep-days 0` to turn off background recording. Pass `--version` to print the build version and exit. Pass `--debug` to log every step.
 
 ## Controls
 
-- Scroll the mouse wheel over the microscope field to zoom smoothly toward the cursor from `0.75x` to `6.0x` at full resolution, and drag to pan.
+- Scroll the mouse wheel or pinch on a touchscreen or trackpad over the microscope field to zoom smoothly from `0.75x` to `6.0x` at full resolution, and drag to pan.
 - Press `0` or click the magnification pill to reset zoom and pan, or press `+` and `-` to step zoom.
 - Click any pod disc, node membrane, or node label to inspect it in the bottom strip and illuminate its capillary veins.
 - Click `Details`, double-click a pod or node, or press `i` or `Enter` to toggle the `Connections`, `Spec`, and `Live` drawer.
 - Click any linked workload inside the `Connections` tab to jump directly along that vein.
+- Click the restart count in the inspector strip, or open the `Live` tab and click `Before restart` or `What is new`, to inspect pre-restart logs and compare them with a healthy run.
+- Drag the timeline below the field to replay recorded history, click any mark or press `[` and `]` to jump between changes, click the play button to play back history, or click `Back to live` or press `Escape` to return to live.
 - Click the unready summary in the upper right or press `n` to step through failing and starting pods.
 - Click the previous and next buttons or press `ArrowLeft` and `ArrowRight` to step through pods or nodes.
 - Press `Space` or click the pause button to freeze or resume motion.
@@ -64,20 +71,24 @@ Available command-line flags are listed below.
 
 ## Project layout
 
-- `main.go` parses command-line flags, starts the Hypertext Transfer Protocol server, and handles shutdown signals.
-- `internal/model/types.go` defines cluster snapshots, topology edges, container specs, events, logs, and context payloads.
-- `internal/history/ring.go` retains in-memory rolling processor and memory series for sparklines.
-- `internal/k8s/quantity.go` parses Kubernetes processor and memory quantity strings.
-- `internal/k8s/classify.go` classifies active pods into ready, starting, and failing states, extracts container requests and limits, and filters finished jobs.
+- `main.go` parses command-line flags, opens the recording store, starts the Hypertext Transfer Protocol server, and handles clean shutdown signals.
+- `internal/model/types.go` defines cluster snapshots, topology edges, container specs, run ends, events, logs, timelines, and marks.
+- `internal/history/history.go` retains one hour of rolling processor and memory series for sparklines.
+- `internal/k8s/proxy.go` runs a read-only `kubectl proxy` per cluster restricted to Culture's allowed read paths.
+- `internal/k8s/mirror.go` and `internal/k8s/follow.go` keep live object copies current through Kubernetes watches and periodic metrics refreshes.
+- `internal/k8s/health.go` and `internal/k8s/classify.go` classify pods and nodes, track container run ends and restart times, and filter finished jobs.
 - `internal/k8s/topology.go` matches Services, Ingresses, LoadBalancers, Certificates, and PersistentVolumeClaims into verified pod veins.
-- `internal/k8s/client.go` discovers kubeconfig contexts, loads cluster resources in parallel, fetches events and container logs on demand, and streams watch events.
-- `internal/sim/sim.go` generates the four deterministic simulation clusters with synthetic edges, events, and logs.
-- `internal/server/server.go` serves the JavaScript Object Notation endpoints, Server-Sent Events stream, and embedded web assets.
-- `web/embed.go` embeds the static frontend and bundled font files into the binary.
-- `web/static/layout.js` computes curated presets for one through seven nodes, namespace-aware pod clustering, and general organic packing for larger clusters.
-- `web/static/renderer.js` generates procedural membranes, biconcave pod discs, biological cues, capillary veins, and micro-labels on a 2D canvas.
-- `web/static/app.js` manages cluster switching, live stream updates, the expandable inspector drawer, and keyboard navigation.
+- `internal/k8s/client.go` discovers kubeconfig contexts and fetches events and container logs through the shared proxy.
+- `internal/record/` writes compressed incremental cluster recordings, extracts timeline marks, prunes old files, and replays any recorded moment.
+- `internal/sim/` generates the four deterministic simulation clusters with synthetic edges, events, and logs.
+- `internal/server/hub.go` and `internal/server/server.go` share each cluster collector across tabs, serve the JavaScript Object Notation endpoints, stream Server-Sent Events, and serve embedded web assets.
+- `web/embed.go` embeds the static frontend, bundled fonts, and `bloodtrail` WebAssembly into the binary.
+- `web/static/layout.js` computes curated presets, namespace-aware pod clustering, stable remembered positions, and organic packing for larger clusters.
+- `web/static/renderer.js` draws procedural membranes, biconcave pod discs, biological cues, capillary veins, and micro-labels on a two-dimensional canvas.
+- `web/static/timeline.js` computes timeline windows, clusters marks, advances gap-skipping playback, and builds one-line period summaries.
+- `web/static/runs.js`, `web/static/logs.js`, `web/static/compare.js`, and `web/static/compare-worker.js` pick healthy reference runs and compare container logs in a Web Worker using `bloodtrail`.
+- `web/static/link.js`, `web/static/drawer.js`, `web/static/dom.js`, `web/static/format.js`, and `web/static/app.js` manage live freshness tracking, non-resetting Document Object Model updates, playback scrubbing, and keyboard navigation.
 
 ## License
 
-MIT. Bundled Anton and OpenMono Kinky fonts use the SIL Open Font License 1.1 (`web/static/fonts/Anton-OFL.txt` and `web/static/fonts/OpenMono-OFL.txt`).
+MIT. Bundled Anton and OpenMono Kinky fonts use the SIL Open Font License 1.1 (`web/static/fonts/Anton-OFL.txt` and `web/static/fonts/OpenMono-OFL.txt`). Embedded `bloodtrail` WebAssembly uses the MIT license (`web/static/vendor/bloodtrail-LICENSE.txt`).

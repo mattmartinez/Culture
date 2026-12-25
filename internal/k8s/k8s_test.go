@@ -1,10 +1,36 @@
 package k8s
 
 import (
+	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/mattmartinez/Culture/internal/model"
 )
+
+var testNow = time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+
+func decode[T any](t *testing.T, raw string) []T {
+	t.Helper()
+	var list kubeList[T]
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		t.Fatalf("decode %.60s: %v", raw, err)
+	}
+	return list.Items
+}
+
+func podNamed(t *testing.T, snap *model.ClusterSnapshot, name string) model.PodInfo {
+	t.Helper()
+	for _, n := range snap.Nodes {
+		for _, p := range n.Pods {
+			if p.Name == name {
+				return p
+			}
+		}
+	}
+	t.Fatalf("pod %q is not in the snapshot", name)
+	return model.PodInfo{}
+}
 
 func TestParseCPUMilli(t *testing.T) {
 	cases := []struct {
@@ -56,7 +82,7 @@ func TestParseMemBytes(t *testing.T) {
 }
 
 func TestBuildSnapshotClassificationAndMetrics(t *testing.T) {
-	nodesJSON := []byte(`{
+	nodesJSON := `{
 		"items": [
 			{
 				"metadata": {"name": "ip-10-42-17", "uid": "n1"},
@@ -67,9 +93,9 @@ func TestBuildSnapshotClassificationAndMetrics(t *testing.T) {
 				}
 			}
 		]
-	}`)
+	}`
 
-	podsJSON := []byte(`{
+	podsJSON := `{
 		"items": [
 			{
 				"metadata": {"name": "checkout-b6a48", "namespace": "payments", "uid": "p1"},
@@ -113,26 +139,28 @@ func TestBuildSnapshotClassificationAndMetrics(t *testing.T) {
 				"status": {"phase": "Succeeded"}
 			}
 		]
-	}`)
+	}`
 
-	nodeMetricsJSON := []byte(`{
+	nodeMetricsJSON := `{
 		"items": [{
 			"metadata": {"name": "ip-10-42-17"},
 			"usage": {"cpu": "2000m", "memory": "8Gi"}
 		}]
-	}`)
+	}`
 
-	podMetricsJSON := []byte(`{
+	podMetricsJSON := `{
 		"items": [{
 			"metadata": {"name": "ingress-bkk2y", "namespace": "gateway"},
 			"containers": [{"name": "proxy", "usage": {"cpu": "553m", "memory": "145Mi"}}]
 		}]
-	}`)
+	}`
 
-	snap, err := BuildSnapshot("prod", "prod-us-east-1", nodesJSON, podsJSON, nodeMetricsJSON, podMetricsJSON)
-	if err != nil {
-		t.Fatalf("BuildSnapshot failed: %v", err)
-	}
+	snap := buildSnapshot("prod", "prod-us-east-1", clusterObjects{
+		nodes:       decode[kubeNode](t, nodesJSON),
+		pods:        decode[kubePod](t, podsJSON),
+		nodeMetrics: decode[kubeNodeMetrics](t, nodeMetricsJSON),
+		podMetrics:  decode[kubePodMetrics](t, podMetricsJSON),
+	}, testNow)
 
 	if snap.NodeCount != 1 {
 		t.Fatalf("NodeCount = %d, want 1", snap.NodeCount)
@@ -155,47 +183,47 @@ func TestBuildSnapshotClassificationAndMetrics(t *testing.T) {
 		t.Fatalf("node MemPercent = %v, want 50", n.MemPercent)
 	}
 
-	if n.Pods[0].Mode != model.PodModeFailing || n.Pods[0].Status != "CrashLoopBackOff" || n.Pods[0].LastExit != "OOMKilled" || n.Pods[0].Restarts != 9 {
-		t.Fatalf("failing pod mismatch: %+v", n.Pods[0])
+	failing := podNamed(t, snap, "checkout-b6a48")
+	if failing.Mode != model.PodModeFailing || failing.Status != "CrashLoopBackOff" || failing.LastExit != "OOMKilled" || failing.Restarts != 9 {
+		t.Fatalf("failing pod mismatch: %+v", failing)
 	}
-	if n.Pods[1].Mode != model.PodModeStarting || n.Pods[1].Status != "ContainerCreating" || n.Pods[1].CPUMilli != nil || n.Pods[1].MemBytes != nil {
-		t.Fatalf("starting pod mismatch: %+v", n.Pods[1])
+	starting := podNamed(t, snap, "checkout-b800s")
+	if starting.Mode != model.PodModeStarting || starting.Status != "ContainerCreating" || starting.CPUMilli != nil || starting.MemBytes != nil {
+		t.Fatalf("starting pod mismatch: %+v", starting)
 	}
-	if n.Pods[2].Mode != model.PodModeReady || n.Pods[2].CPUMilli == nil || *n.Pods[2].CPUMilli != 553 {
-		t.Fatalf("ready pod mismatch: %+v", n.Pods[2])
+	ready := podNamed(t, snap, "ingress-bkk2y")
+	if ready.Mode != model.PodModeReady || ready.CPUMilli == nil || *ready.CPUMilli != 553 {
+		t.Fatalf("ready pod mismatch: %+v", ready)
 	}
 }
 
 func TestTopologyExtraction(t *testing.T) {
-	nodesJSON := []byte(`{"items":[{"metadata":{"name":"k3s-01","uid":"n1"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}`)
-	podsJSON := []byte(`{"items":[
+	nodesJSON := `{"items":[{"metadata":{"name":"k3s-01","uid":"n1"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}`
+	podsJSON := `{"items":[
 		{"metadata":{"name":"traefik-abc12-xyz99","namespace":"kube-system","uid":"p-traefik","labels":{"app":"traefik"},"ownerReferences":[{"kind":"ReplicaSet","name":"traefik-abc12345"}]},"spec":{"nodeName":"k3s-01","containers":[{"name":"traefik","image":"traefik:3.8","ports":[{"containerPort":8000}]}]},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}},
 		{"metadata":{"name":"speaker-rnw8h","namespace":"metallb-system","uid":"p-speaker","labels":{"app":"metallb"}},"spec":{"nodeName":"k3s-01","containers":[{"name":"speaker","image":"speaker:v0.16"}]},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}},
 		{"metadata":{"name":"cert-manager-5946b9c5d-h529g","namespace":"cert-manager","uid":"p-cm","labels":{"app":"cert-manager"}},"spec":{"nodeName":"k3s-01","containers":[{"name":"cert-manager","image":"cm:v1.22"}]},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}},
 		{"metadata":{"name":"local-path-provisioner-9669574b5-j58zk","namespace":"kube-system","uid":"p-lpp","labels":{"app":"lpp"}},"spec":{"nodeName":"k3s-01","containers":[{"name":"lpp","image":"lpp:v0.0.38"}]},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}},
 		{"metadata":{"name":"vault-9f758997d-qk45l","namespace":"vault","uid":"p-vault","labels":{"app":"vault"},"ownerReferences":[{"kind":"ReplicaSet","name":"vault-9f758997d"}]},"spec":{"nodeName":"k3s-01","volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"vault-data"}}],"containers":[{"name":"vault","image":"bluehelix-vault:v1","resources":{"requests":{"cpu":"50m","memory":"128Mi"},"limits":{"cpu":"500m","memory":"512Mi"}}}]},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}
-	]}`)
+	]}`
 
-	extras := SnapshotExtras{
-		ServicesRaw: []byte(`{"items":[
+	snap := buildSnapshot("default", "default", clusterObjects{
+		nodes: decode[kubeNode](t, nodesJSON),
+		pods:  decode[kubePod](t, podsJSON),
+		services: decode[kubeService](t, `{"items":[
 			{"metadata":{"name":"traefik","namespace":"kube-system"},"spec":{"type":"LoadBalancer","selector":{"app":"traefik"},"ports":[{"port":80,"protocol":"TCP"}]},"status":{"loadBalancer":{"ingress":[{"ip":"10.23.20.240"}]}}},
 			{"metadata":{"name":"vault","namespace":"vault"},"spec":{"type":"ClusterIP","clusterIP":"10.43.196.169","selector":{"app":"vault"},"ports":[{"port":80,"protocol":"TCP"}]}}
 		]}`),
-		IngressesRaw: []byte(`{"items":[
+		ingresses: decode[kubeIngress](t, `{"items":[
 			{"metadata":{"name":"vault","namespace":"vault"},"spec":{"ingressClassName":"traefik","tls":[{"hosts":["vault.lan"],"secretName":"vault-tls"}],"rules":[{"host":"vault.lan","http":{"paths":[{"backend":{"service":{"name":"vault"}}}]}}]}}
 		]}`),
-		PVCsRaw: []byte(`{"items":[
+		volumeClaims: decode[kubePVC](t, `{"items":[
 			{"metadata":{"name":"vault-data","namespace":"vault"},"spec":{"storageClassName":"local-path"},"status":{"capacity":{"storage":"1Gi"}}}
 		]}`),
-		CertificatesRaw: []byte(`{"items":[
+		certificates: decode[kubeCert](t, `{"items":[
 			{"metadata":{"name":"vault-tls","namespace":"vault"},"spec":{"secretName":"vault-tls"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}
 		]}`),
-	}
-
-	snap, err := BuildSnapshotWithExtras("default", "default", nodesJSON, podsJSON, nil, nil, extras)
-	if err != nil {
-		t.Fatalf("BuildSnapshotWithExtras failed: %v", err)
-	}
+	}, testNow)
 
 	kinds := make(map[string]bool)
 	for _, e := range snap.Edges {
@@ -212,15 +240,7 @@ func TestTopologyExtraction(t *testing.T) {
 		}
 	}
 
-	var vaultPod *model.PodInfo
-	for i := range snap.Nodes[0].Pods {
-		if snap.Nodes[0].Pods[i].ID == "p-vault" {
-			vaultPod = &snap.Nodes[0].Pods[i]
-		}
-	}
-	if vaultPod == nil {
-		t.Fatalf("vault pod not found")
-	}
+	vaultPod := podNamed(t, snap, "vault-9f758997d-qk45l")
 	if vaultPod.ShortName != "vault" || vaultPod.OwnerKind != "Deployment" || vaultPod.OwnerName != "vault" {
 		t.Fatalf("unexpected vault owner/shortName: %+v", vaultPod)
 	}

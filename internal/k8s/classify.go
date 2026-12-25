@@ -1,9 +1,7 @@
 package k8s
 
 import (
-	"encoding/json"
-	"fmt"
-	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -11,43 +9,21 @@ import (
 	"github.com/mattmartinez/Culture/internal/model"
 )
 
-type kubeNodeList struct {
-	Items []kubeNode `json:"items"`
-}
-
-type kubeNode struct {
+type kubeList[T any] struct {
 	Metadata struct {
-		Name              string            `json:"name"`
-		UID               string            `json:"uid"`
-		CreationTimestamp string            `json:"creationTimestamp"`
-		Labels            map[string]string `json:"labels"`
+		ResourceVersion string `json:"resourceVersion"`
+		Continue        string `json:"continue"`
 	} `json:"metadata"`
-	Spec struct {
-		Unschedulable bool `json:"unschedulable"`
-	} `json:"spec"`
-	Status struct {
-		Allocatable map[string]string `json:"allocatable"`
-		Capacity    map[string]string `json:"capacity"`
-		Conditions  []struct {
-			Type   string `json:"type"`
-			Status string `json:"status"`
-			Reason string `json:"reason"`
-		} `json:"conditions"`
-		NodeInfo struct {
-			KubeletVersion string `json:"kubeletVersion"`
-		} `json:"nodeInfo"`
-	} `json:"status"`
+	Items []T `json:"items"`
 }
 
-type kubePodList struct {
-	Items []kubePod `json:"items"`
-}
-
-type kubePod struct {
+// kubeObject is the part that every Kubernetes object has.
+type kubeObject struct {
 	Metadata struct {
 		Name              string            `json:"name"`
 		Namespace         string            `json:"namespace"`
 		UID               string            `json:"uid"`
+		ResourceVersion   string            `json:"resourceVersion"`
 		CreationTimestamp string            `json:"creationTimestamp"`
 		DeletionTimestamp string            `json:"deletionTimestamp"`
 		Labels            map[string]string `json:"labels"`
@@ -56,40 +32,40 @@ type kubePod struct {
 			Name string `json:"name"`
 		} `json:"ownerReferences"`
 	} `json:"metadata"`
+}
+
+func (o kubeObject) key() string     { return o.Metadata.Namespace + "/" + o.Metadata.Name }
+func (o kubeObject) version() string { return o.Metadata.ResourceVersion }
+
+type kubeCondition struct {
+	Type               string `json:"type"`
+	Status             string `json:"status"`
+	Reason             string `json:"reason"`
+	LastTransitionTime string `json:"lastTransitionTime"`
+}
+
+type kubeNode struct {
+	kubeObject
 	Spec struct {
-		NodeName       string `json:"nodeName"`
-		InitContainers []struct {
-			Name          string `json:"name"`
-			Image         string `json:"image"`
-			RestartPolicy string `json:"restartPolicy"`
-			Ports         []struct {
-				ContainerPort int `json:"containerPort"`
-			} `json:"ports"`
-			Env []struct {
-				Name  string `json:"name"`
-				Value string `json:"value"`
-			} `json:"env"`
-			Resources struct {
-				Requests map[string]string `json:"requests"`
-				Limits   map[string]string `json:"limits"`
-			} `json:"resources"`
-		} `json:"initContainers"`
-		Containers []struct {
-			Name  string `json:"name"`
-			Image string `json:"image"`
-			Ports []struct {
-				ContainerPort int `json:"containerPort"`
-			} `json:"ports"`
-			Env []struct {
-				Name  string `json:"name"`
-				Value string `json:"value"`
-			} `json:"env"`
-			Resources struct {
-				Requests map[string]string `json:"requests"`
-				Limits   map[string]string `json:"limits"`
-			} `json:"resources"`
-		} `json:"containers"`
-		Volumes []struct {
+		Unschedulable bool `json:"unschedulable"`
+	} `json:"spec"`
+	Status struct {
+		Allocatable map[string]string `json:"allocatable"`
+		Capacity    map[string]string `json:"capacity"`
+		Conditions  []kubeCondition   `json:"conditions"`
+		NodeInfo    struct {
+			KubeletVersion string `json:"kubeletVersion"`
+		} `json:"nodeInfo"`
+	} `json:"status"`
+}
+
+type kubePod struct {
+	kubeObject
+	Spec struct {
+		NodeName       string          `json:"nodeName"`
+		InitContainers []kubeContainer `json:"initContainers"`
+		Containers     []kubeContainer `json:"containers"`
+		Volumes        []struct {
 			Name                  string `json:"name"`
 			PersistentVolumeClaim *struct {
 				ClaimName string `json:"claimName"`
@@ -106,18 +82,31 @@ type kubePod struct {
 		} `json:"volumes"`
 	} `json:"spec"`
 	Status struct {
-		Phase      string `json:"phase"`
-		Reason     string `json:"reason"`
-		PodIP      string `json:"podIP"`
-		QOSClass   string `json:"qosClass"`
-		Conditions []struct {
-			Type   string `json:"type"`
-			Status string `json:"status"`
-			Reason string `json:"reason"`
-		} `json:"conditions"`
+		Phase                 string                `json:"phase"`
+		Reason                string                `json:"reason"`
+		PodIP                 string                `json:"podIP"`
+		QOSClass              string                `json:"qosClass"`
+		Conditions            []kubeCondition       `json:"conditions"`
 		InitContainerStatuses []kubeContainerStatus `json:"initContainerStatuses"`
 		ContainerStatuses     []kubeContainerStatus `json:"containerStatuses"`
 	} `json:"status"`
+}
+
+type kubeContainer struct {
+	Name          string `json:"name"`
+	Image         string `json:"image"`
+	RestartPolicy string `json:"restartPolicy"`
+	Ports         []struct {
+		ContainerPort int `json:"containerPort"`
+	} `json:"ports"`
+	Env []struct {
+		Name  string `json:"name"`
+		Value string `json:"value"`
+	} `json:"env"`
+	Resources struct {
+		Requests map[string]string `json:"requests"`
+		Limits   map[string]string `json:"limits"`
+	} `json:"resources"`
 }
 
 type kubeContainerStatus struct {
@@ -129,9 +118,13 @@ type kubeContainerStatus struct {
 }
 
 type kubeContainerState struct {
-	Running    *struct{}            `json:"running,omitempty"`
+	Running    *kubeRunningState    `json:"running,omitempty"`
 	Waiting    *kubeWaitingState    `json:"waiting,omitempty"`
 	Terminated *kubeTerminatedState `json:"terminated,omitempty"`
+}
+
+type kubeRunningState struct {
+	StartedAt string `json:"startedAt"`
 }
 
 type kubeWaitingState struct {
@@ -140,613 +133,320 @@ type kubeWaitingState struct {
 }
 
 type kubeTerminatedState struct {
-	ExitCode int    `json:"exitCode"`
-	Reason   string `json:"reason"`
+	ExitCode   int    `json:"exitCode"`
+	Reason     string `json:"reason"`
+	StartedAt  string `json:"startedAt"`
+	FinishedAt string `json:"finishedAt"`
 }
 
-type kubeNodeMetricsList struct {
-	Items []struct {
-		Metadata struct {
-			Name string `json:"name"`
-		} `json:"metadata"`
-		Usage struct {
-			CPU    string `json:"cpu"`
-			Memory string `json:"memory"`
-		} `json:"usage"`
-	} `json:"items"`
+type kubeUsage struct {
+	CPU    string `json:"cpu"`
+	Memory string `json:"memory"`
 }
 
-type kubePodMetricsList struct {
-	Items []struct {
-		Metadata struct {
-			Name      string `json:"name"`
-			Namespace string `json:"namespace"`
-		} `json:"metadata"`
-		Containers []struct {
-			Name  string `json:"name"`
-			Usage struct {
-				CPU    string `json:"cpu"`
-				Memory string `json:"memory"`
-			} `json:"usage"`
-		} `json:"containers"`
-	} `json:"items"`
+type kubeNodeMetrics struct {
+	kubeObject
+	Usage kubeUsage `json:"usage"`
 }
 
-type podUsage struct {
-	cpuMilli int64
-	memBytes int64
-	hasCPU   bool
-	hasMem   bool
+type kubePodMetrics struct {
+	kubeObject
+	Containers []struct {
+		Name  string    `json:"name"`
+		Usage kubeUsage `json:"usage"`
+	} `json:"containers"`
 }
 
-type nodeUsage struct {
-	cpuMilli int64
-	memBytes int64
-	hasCPU   bool
-	hasMem   bool
+// clusterObjects holds everything Culture reads from one cluster.
+type clusterObjects struct {
+	nodes        []kubeNode
+	pods         []kubePod
+	services     []kubeService
+	ingresses    []kubeIngress
+	volumeClaims []kubePVC
+	certificates []kubeCert
+	nodeMetrics  []kubeNodeMetrics
+	podMetrics   []kubePodMetrics
+	metricsReady bool
+	missing      []model.MissingSource
 }
 
-// BuildSnapshot converts raw Kubernetes API JSON payloads into a Culture ClusterSnapshot.
-func BuildSnapshot(contextID, clusterName string, nodesRaw, podsRaw, nodeMetricsRaw, podMetricsRaw []byte) (*model.ClusterSnapshot, error) {
-	return BuildSnapshotWithExtras(contextID, clusterName, nodesRaw, podsRaw, nodeMetricsRaw, podMetricsRaw, SnapshotExtras{})
+type usage struct {
+	cpuMilli *int64
+	memBytes *int64
 }
 
-// BuildSnapshotWithExtras parses cluster nodes, pods, metrics, and optional topology resources.
-func BuildSnapshotWithExtras(contextID, clusterName string, nodesRaw, podsRaw, nodeMetricsRaw, podMetricsRaw []byte, extras SnapshotExtras) (*model.ClusterSnapshot, error) {
-	now := time.Now().UTC()
-
-	var nl kubeNodeList
-	if err := json.Unmarshal(nodesRaw, &nl); err != nil {
-		return nil, fmt.Errorf("parse nodes json: %w", err)
+func (u *usage) add(k kubeUsage) {
+	if v, err := ParseCPUMilli(k.CPU); err == nil {
+		u.cpuMilli = addTo(u.cpuMilli, v)
 	}
-	var pl kubePodList
-	if err := json.Unmarshal(podsRaw, &pl); err != nil {
-		return nil, fmt.Errorf("parse pods json: %w", err)
+	if v, err := ParseMemBytes(k.Memory); err == nil {
+		u.memBytes = addTo(u.memBytes, v)
 	}
+}
 
-	nodeMetrics := make(map[string]nodeUsage)
-	metricsReady := false
-	if len(nodeMetricsRaw) > 0 {
-		var nml kubeNodeMetricsList
-		if err := json.Unmarshal(nodeMetricsRaw, &nml); err == nil {
-			metricsReady = true
-			for _, item := range nml.Items {
-				var u nodeUsage
-				if item.Usage.CPU != "" {
-					if v, err := ParseCPUMilli(item.Usage.CPU); err == nil {
-						u.cpuMilli = v
-						u.hasCPU = true
-					}
-				}
-				if item.Usage.Memory != "" {
-					if v, err := ParseMemBytes(item.Usage.Memory); err == nil {
-						u.memBytes = v
-						u.hasMem = true
-					}
-				}
-				nodeMetrics[item.Metadata.Name] = u
-			}
-		}
+func addTo(sum *int64, v int64) *int64 {
+	if sum != nil {
+		v += *sum
 	}
+	return &v
+}
 
-	podMetrics := make(map[string]podUsage)
-	if len(podMetricsRaw) > 0 {
-		var pml kubePodMetricsList
-		if err := json.Unmarshal(podMetricsRaw, &pml); err == nil {
-			metricsReady = true
-			for _, item := range pml.Items {
-				var u podUsage
-				for _, c := range item.Containers {
-					if c.Usage.CPU != "" {
-						if v, err := ParseCPUMilli(c.Usage.CPU); err == nil {
-							u.cpuMilli += v
-							u.hasCPU = true
-						}
-					}
-					if c.Usage.Memory != "" {
-						if v, err := ParseMemBytes(c.Usage.Memory); err == nil {
-							u.memBytes += v
-							u.hasMem = true
-						}
-					}
-				}
-				key := item.Metadata.Namespace + "/" + item.Metadata.Name
-				podMetrics[key] = u
-			}
-		}
+// buildSnapshot turns the objects read from one cluster into what the page draws.
+func buildSnapshot(contextID, clusterName string, objs clusterObjects, now time.Time) *model.ClusterSnapshot {
+	nodeUsage := make(map[string]usage, len(objs.nodeMetrics))
+	for _, m := range objs.nodeMetrics {
+		var u usage
+		u.add(m.Usage)
+		nodeUsage[m.Metadata.Name] = u
 	}
-
-	nodesByName := make(map[string]*model.NodeInfo, len(nl.Items))
-	nodeList := make([]*model.NodeInfo, 0, len(nl.Items))
-	distro := ""
-
-	for _, kn := range nl.Items {
-		if distro == "" && kn.Status.NodeInfo.KubeletVersion != "" {
-			distro = detectDistro(kn.Status.NodeInfo.KubeletVersion, kn.Metadata.Labels)
+	podUsage := make(map[string]usage, len(objs.podMetrics))
+	for _, m := range objs.podMetrics {
+		var u usage
+		for _, c := range m.Containers {
+			u.add(c.Usage)
 		}
-
-		ready := false
-		for _, cond := range kn.Status.Conditions {
-			if cond.Type == "Ready" && cond.Status == "True" {
-				ready = true
-				break
-			}
-		}
-
-		status := "NotReady"
-		if ready {
-			status = "Ready"
-		}
-		if kn.Spec.Unschedulable {
-			status += ",SchedulingDisabled"
-		}
-
-		allocCPU := resourceQuantity(kn.Status.Allocatable, kn.Status.Capacity, "cpu")
-		allocMem := resourceQuantity(kn.Status.Allocatable, kn.Status.Capacity, "memory")
-
-		var allocCPUPtr, allocMemPtr, usedCPUPtr, usedMemPtr *int64
-		if allocCPU != "" {
-			if v, err := ParseCPUMilli(allocCPU); err == nil && v > 0 {
-				allocCPUPtr = &v
-			}
-		}
-		if allocMem != "" {
-			if v, err := ParseMemBytes(allocMem); err == nil && v > 0 {
-				allocMemPtr = &v
-			}
-		}
-
-		var cpuPct, memPct *int
-		if usage, ok := nodeMetrics[kn.Metadata.Name]; ok {
-			if usage.hasCPU {
-				u := usage.cpuMilli
-				usedCPUPtr = &u
-				if allocCPUPtr != nil && *allocCPUPtr > 0 {
-					pct := int(math.Round(float64(u) / float64(*allocCPUPtr) * 100))
-					if pct > 100 {
-						pct = 100
-					}
-					cpuPct = &pct
-				}
-			}
-			if usage.hasMem {
-				u := usage.memBytes
-				usedMemPtr = &u
-				if allocMemPtr != nil && *allocMemPtr > 0 {
-					pct := int(math.Round(float64(u) / float64(*allocMemPtr) * 100))
-					if pct > 100 {
-						pct = 100
-					}
-					memPct = &pct
-				}
-			}
-		}
-
-		id := kn.Metadata.UID
-		if id == "" {
-			id = "node:" + kn.Metadata.Name
-		}
-
-		ni := &model.NodeInfo{
-			ID:             id,
-			Name:           kn.Metadata.Name,
-			Ready:          ready,
-			Status:         status,
-			KubeletVersion: kn.Status.NodeInfo.KubeletVersion,
-			Roles:          extractNodeRoles(kn.Metadata.Labels),
-			AgeSec:         parseAgeSec(kn.Metadata.CreationTimestamp, now),
-			CPUPercent:     cpuPct,
-			MemPercent:     memPct,
-			AllocCPUMilli:  allocCPUPtr,
-			AllocMemBytes:  allocMemPtr,
-			UsedCPUMilli:   usedCPUPtr,
-			UsedMemBytes:   usedMemPtr,
-			Pods:           []model.PodInfo{},
-		}
-		nodesByName[kn.Metadata.Name] = ni
-		nodeList = append(nodeList, ni)
-	}
-
-	var unscheduled []model.PodInfo
-	totalReady := 0
-	totalPods := 0
-	notReady := 0
-	rawByPodID := make(map[string]kubePod)
-
-	for _, kp := range pl.Items {
-		if kp.Status.Phase == "Succeeded" {
-			continue
-		}
-
-		mode, status, lastExit, restarts := ClassifyPod(kp)
-		key := kp.Metadata.Namespace + "/" + kp.Metadata.Name
-
-		var cpuPtr, memPtr *int64
-		if usage, ok := podMetrics[key]; ok {
-			if usage.hasCPU {
-				v := usage.cpuMilli
-				cpuPtr = &v
-			}
-			if usage.hasMem {
-				v := usage.memBytes
-				memPtr = &v
-			}
-		}
-
-		id := kp.Metadata.UID
-		if id == "" {
-			id = "pod:" + key
-		}
-		rawByPodID[id] = kp
-
-		nodeName := kp.Spec.NodeName
-		if nodeName == "" {
-			nodeName = "unscheduled"
-		}
-
-		containers, readyCount, cpuReq, cpuLim, memReq, memLim := parseContainers(kp)
-		vols, hasStorage := parseVolumes(kp)
-		ownerKind, ownerName := resolveOwner(kp)
-
-		pi := model.PodInfo{
-			ID:              id,
-			Name:            kp.Metadata.Name,
-			ShortName:       deriveShortName(kp.Metadata.Name, ownerKind, ownerName),
-			NS:              kp.Metadata.Namespace,
-			NodeName:        nodeName,
-			Mode:            mode,
-			Status:          status,
-			LastExit:        lastExit,
-			CPUMilli:        cpuPtr,
-			MemBytes:        memPtr,
-			CPURequestMilli: cpuReq,
-			CPULimitMilli:   cpuLim,
-			MemRequestBytes: memReq,
-			MemLimitBytes:   memLim,
-			Restarts:        restarts,
-			AgeSec:          parseAgeSec(kp.Metadata.CreationTimestamp, now),
-			PodIP:           kp.Status.PodIP,
-			OwnerKind:       ownerKind,
-			OwnerName:       ownerName,
-			QoSClass:        kp.Status.QOSClass,
-			ReadyContainers: readyCount,
-			ContainerCount:  len(containers),
-			HasStorage:      hasStorage,
-			Containers:      containers,
-			Volumes:         vols,
-		}
-
-		totalPods++
-		if mode == model.PodModeReady {
-			totalReady++
-		} else {
-			notReady++
-		}
-
-		if kp.Spec.NodeName == "" {
-			unscheduled = append(unscheduled, pi)
-			continue
-		}
-
-		target, ok := nodesByName[kp.Spec.NodeName]
-		if !ok {
-			target = &model.NodeInfo{
-				ID:     "node:" + kp.Spec.NodeName,
-				Name:   kp.Spec.NodeName,
-				Ready:  false,
-				Status: "NotReady",
-				Pods:   []model.PodInfo{},
-			}
-			nodesByName[kp.Spec.NodeName] = target
-			nodeList = append(nodeList, target)
-		}
-		if cpuReq != nil {
-			target.ReqCPUMilli += *cpuReq
-		}
-		if memReq != nil {
-			target.ReqMemBytes += *memReq
-		}
-		target.Pods = append(target.Pods, pi)
-	}
-
-	if len(unscheduled) > 0 {
-		nodeList = append(nodeList, &model.NodeInfo{
-			ID:           "node:unscheduled",
-			Name:         "unscheduled",
-			Ready:        false,
-			Status:       "Pending",
-			VirtualGroup: true,
-			Pods:         unscheduled,
-		})
-	}
-
-	realNodeCount := 0
-	finalNodes := make([]model.NodeInfo, 0, len(nodeList))
-	for _, n := range nodeList {
-		sort.SliceStable(n.Pods, func(i, j int) bool {
-			if n.Pods[i].Mode != n.Pods[j].Mode {
-				return n.Pods[i].Mode > n.Pods[j].Mode
-			}
-			if n.Pods[i].NS != n.Pods[j].NS {
-				return n.Pods[i].NS < n.Pods[j].NS
-			}
-			return n.Pods[i].Name < n.Pods[j].Name
-		})
-		readyCount := 0
-		for _, p := range n.Pods {
-			if p.Mode == model.PodModeReady {
-				readyCount++
-			}
-		}
-		n.PodsReady = readyCount
-		n.PodsTotal = len(n.Pods)
-		if !n.VirtualGroup {
-			realNodeCount++
-		}
-		finalNodes = append(finalNodes, *n)
-	}
-
-	sort.SliceStable(finalNodes, func(i, j int) bool {
-		if finalNodes[i].VirtualGroup != finalNodes[j].VirtualGroup {
-			return !finalNodes[i].VirtualGroup
-		}
-		if finalNodes[i].PodsTotal != finalNodes[j].PodsTotal {
-			return finalNodes[i].PodsTotal > finalNodes[j].PodsTotal
-		}
-		return finalNodes[i].Name < finalNodes[j].Name
-	})
-
-	if clusterName == "" {
-		clusterName = contextID
+		podUsage[m.Metadata.Namespace+"/"+m.Metadata.Name] = u
 	}
 
 	snap := &model.ClusterSnapshot{
-		Source:        "live",
-		ContextID:     contextID,
-		ClusterName:   clusterName,
-		Distro:        distro,
-		NodeCount:     realNodeCount,
-		PodsReady:     totalReady,
-		PodsTotal:     totalPods,
-		NotReadyCount: notReady,
-		MetricsReady:  metricsReady,
-		UpdatedAt:     now,
-		Nodes:         finalNodes,
+		Source:       "live",
+		ContextID:    contextID,
+		ClusterName:  firstNonEmpty(clusterName, contextID),
+		NodeCount:    len(objs.nodes),
+		MetricsReady: objs.metricsReady,
+		Missing:      objs.missing,
+		UpdatedAt:    now,
 	}
 
-	// Build pointers into finalNodes so topology enrichment mutates the returned snapshot directly.
-	records := make(map[string]*podRecord, totalPods)
-	for i := range snap.Nodes {
-		for j := range snap.Nodes[i].Pods {
-			p := &snap.Nodes[i].Pods[j]
-			raw := rawByPodID[p.ID]
-			records[p.ID] = &podRecord{
-				pod:    p,
-				labels: raw.Metadata.Labels,
-				raw:    raw,
-			}
-		}
+	nodesByName := make(map[string]*model.NodeInfo, len(objs.nodes))
+	nodeList := make([]*model.NodeInfo, 0, len(objs.nodes))
+	addNode := func(n *model.NodeInfo) *model.NodeInfo {
+		nodesByName[n.Name] = n
+		nodeList = append(nodeList, n)
+		return n
 	}
-	attachTopology(snap, records, extras)
-
-	return snap, nil
-}
-
-// ClassifyPod maps a Kubernetes Pod status to Culture's three health modes.
-func ClassifyPod(p kubePod) (mode model.PodMode, status string, lastExit string, restarts int) {
-	allStatuses := make([]kubeContainerStatus, 0, len(p.Status.InitContainerStatuses)+len(p.Status.ContainerStatuses))
-	allStatuses = append(allStatuses, p.Status.InitContainerStatuses...)
-	allStatuses = append(allStatuses, p.Status.ContainerStatuses...)
-
-	var failingReason string
-	var startingReason string
-
-	for _, cs := range allStatuses {
-		restarts += cs.RestartCount
-
-		if cs.LastState.Terminated != nil {
-			if r := formatTerminated(cs.LastState.Terminated); r != "" && lastExit == "" {
-				lastExit = r
-			}
+	for _, kn := range objs.nodes {
+		if snap.Distro == "" && kn.Status.NodeInfo.KubeletVersion != "" {
+			snap.Distro = detectDistro(kn.Status.NodeInfo.KubeletVersion, kn.Metadata.Labels)
 		}
-		if cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
-			if r := formatTerminated(cs.State.Terminated); r != "" {
-				lastExit = r
-				if failingReason == "" {
-					failingReason = r
-				}
-			}
-		}
-		if cs.State.Waiting != nil && cs.State.Waiting.Reason != "" {
-			r := cs.State.Waiting.Reason
-			if isFailureWaitingReason(r) {
-				if failingReason == "" {
-					failingReason = r
-				}
-			} else if startingReason == "" {
-				startingReason = r
-			}
-		}
+		addNode(describeNode(kn, nodeUsage[kn.Metadata.Name]))
 	}
 
-	if failingReason != "" {
-		if lastExit == "" {
-			lastExit = failingReason
-		}
-		return model.PodModeFailing, failingReason, lastExit, restarts
-	}
-
-	if p.Status.Phase == "Failed" {
-		reason := p.Status.Reason
-		if reason == "" {
-			reason = lastExit
-		}
-		if reason == "" {
-			reason = "Failed"
-		}
-		if lastExit == "" {
-			lastExit = reason
-		}
-		return model.PodModeFailing, reason, lastExit, restarts
-	}
-
-	if p.Metadata.DeletionTimestamp != "" {
-		return model.PodModeStarting, "Terminating", lastExit, restarts
-	}
-
-	if startingReason != "" {
-		return model.PodModeStarting, startingReason, lastExit, restarts
-	}
-
-	if p.Status.Phase == "Pending" {
-		for _, cond := range p.Status.Conditions {
-			if cond.Type == "PodScheduled" && cond.Status == "False" && cond.Reason != "" {
-				return model.PodModeStarting, cond.Reason, lastExit, restarts
-			}
-		}
-		return model.PodModeStarting, "Pending", lastExit, restarts
-	}
-
-	for _, cond := range p.Status.Conditions {
-		if cond.Type == "Ready" && cond.Status == "True" {
-			return model.PodModeReady, "Ready", lastExit, restarts
-		}
-	}
-
-	if p.Status.Phase == "Running" {
-		return model.PodModeStarting, "NotReady", lastExit, restarts
-	}
-
-	fallback := p.Status.Phase
-	if fallback == "" {
-		fallback = "Unknown"
-	}
-	return model.PodModeStarting, fallback, lastExit, restarts
-}
-
-func parseContainers(kp kubePod) (
-	containers []model.ContainerInfo,
-	readyCount int,
-	totalCPUReq, totalCPULim, totalMemReq, totalMemLim *int64,
-) {
-	statusByName := make(map[string]kubeContainerStatus, len(kp.Status.ContainerStatuses)+len(kp.Status.InitContainerStatuses))
-	for _, cs := range kp.Status.InitContainerStatuses {
-		statusByName[cs.Name] = cs
-	}
-	for _, cs := range kp.Status.ContainerStatuses {
-		statusByName[cs.Name] = cs
-	}
-
-	var sumCPUReq, sumCPULim, sumMemReq, sumMemLim int64
-	var hasCPUReq, hasCPULim, hasMemReq, hasMemLim bool
-
-	appendContainer := func(name, image string, portNums []int, reqs, lims map[string]string) {
-		cs := statusByName[name]
-		if cs.Ready {
-			readyCount++
-		}
-
-		cState := "Running"
-		switch {
-		case cs.State.Waiting != nil && cs.State.Waiting.Reason != "":
-			cState = cs.State.Waiting.Reason
-		case cs.State.Terminated != nil:
-			cState = formatTerminated(cs.State.Terminated)
-			if cState == "" {
-				cState = "Terminated"
-			}
-		case cs.State.Running != nil:
-			cState = "Running"
-		case !cs.Ready:
-			cState = "Pending"
-		}
-
-		ports := make([]int, 0, len(portNums))
-		seenPort := make(map[int]struct{})
-		for _, pt := range portNums {
-			if pt > 0 {
-				if _, ok := seenPort[pt]; !ok {
-					seenPort[pt] = struct{}{}
-					ports = append(ports, pt)
-				}
-			}
-		}
-
-		var cCPUReq, cCPULim, cMemReq, cMemLim *int64
-		if raw := reqs["cpu"]; raw != "" {
-			if v, err := ParseCPUMilli(raw); err == nil {
-				cCPUReq = &v
-				sumCPUReq += v
-				hasCPUReq = true
-			}
-		}
-		if raw := lims["cpu"]; raw != "" {
-			if v, err := ParseCPUMilli(raw); err == nil {
-				cCPULim = &v
-				sumCPULim += v
-				hasCPULim = true
-			}
-		}
-		if raw := reqs["memory"]; raw != "" {
-			if v, err := ParseMemBytes(raw); err == nil {
-				cMemReq = &v
-				sumMemReq += v
-				hasMemReq = true
-			}
-		}
-		if raw := lims["memory"]; raw != "" {
-			if v, err := ParseMemBytes(raw); err == nil {
-				cMemLim = &v
-				sumMemLim += v
-				hasMemLim = true
-			}
-		}
-
-		containers = append(containers, model.ContainerInfo{
-			Name:            name,
-			Image:           image,
-			Ready:           cs.Ready,
-			State:           cState,
-			Restarts:        cs.RestartCount,
-			Ports:           ports,
-			CPURequestMilli: cCPUReq,
-			CPULimitMilli:   cCPULim,
-			MemRequestBytes: cMemReq,
-			MemLimitBytes:   cMemLim,
-		})
-	}
-
-	for _, c := range kp.Spec.Containers {
-		ports := make([]int, 0, len(c.Ports))
-		for _, pt := range c.Ports {
-			ports = append(ports, pt.ContainerPort)
-		}
-		appendContainer(c.Name, c.Image, ports, c.Resources.Requests, c.Resources.Limits)
-	}
-	for _, ic := range kp.Spec.InitContainers {
-		if ic.RestartPolicy != "Always" {
+	replaced := replacedPods(objs.pods, now)
+	addressed := addressedServices(objs.services)
+	rawByID := make(map[string]kubePod, len(objs.pods))
+	for _, kp := range objs.pods {
+		if kp.Status.Phase == "Succeeded" || replaced[podID(kp)] || isIdleLoadBalancerHelper(kp, addressed) {
 			continue
 		}
-		ports := make([]int, 0, len(ic.Ports))
-		for _, pt := range ic.Ports {
-			ports = append(ports, pt.ContainerPort)
+		pod := describePod(kp, podUsage[kp.Metadata.Namespace+"/"+kp.Metadata.Name], now)
+		rawByID[pod.ID] = kp
+
+		node := nodesByName[pod.NodeName]
+		if node == nil && kp.Spec.NodeName == "" {
+			node = addNode(&model.NodeInfo{ID: "node:unscheduled", Name: "unscheduled", Status: "Pending", VirtualGroup: true})
+		} else if node == nil {
+			node = addNode(&model.NodeInfo{ID: "node:" + pod.NodeName, Name: pod.NodeName, Status: "NotReady"})
+			snap.NodeCount++
 		}
-		appendContainer(ic.Name, ic.Image, ports, ic.Resources.Requests, ic.Resources.Limits)
+		if pod.CPURequestMilli != nil {
+			node.ReqCPUMilli += *pod.CPURequestMilli
+		}
+		if pod.MemRequestBytes != nil {
+			node.ReqMemBytes += *pod.MemRequestBytes
+		}
+		switch pod.Mode {
+		case model.PodModeTerminating:
+		case model.PodModeReady:
+			node.PodsReady++
+			node.PodsTotal++
+		default:
+			node.PodsTotal++
+			snap.NotReadyCount++
+		}
+		node.Pods = append(node.Pods, pod)
 	}
 
-	if hasCPUReq {
-		totalCPUReq = &sumCPUReq
+	snap.Nodes = make([]model.NodeInfo, 0, len(nodeList))
+	for _, n := range nodeList {
+		if n.Pods == nil {
+			n.Pods = []model.PodInfo{}
+		}
+		snap.PodsReady += n.PodsReady
+		snap.PodsTotal += n.PodsTotal
+		snap.Nodes = append(snap.Nodes, *n)
 	}
-	if hasCPULim {
-		totalCPULim = &sumCPULim
+	snap.Sort()
+
+	var records []podRecord
+	for i := range snap.Nodes {
+		pods := snap.Nodes[i].Pods
+		for j := range pods {
+			records = append(records, podRecord{pod: &pods[j], raw: rawByID[pods[j].ID]})
+		}
 	}
-	if hasMemReq {
-		totalMemReq = &sumMemReq
+	attachTopology(snap, records, objs)
+	return snap
+}
+
+func describeNode(kn kubeNode, used usage) *model.NodeInfo {
+	ready := findCondition(kn.Status.Conditions, "Ready").Status == "True"
+	status := "NotReady"
+	if ready {
+		status = "Ready"
 	}
-	if hasMemLim {
-		totalMemLim = &sumMemLim
+	if kn.Spec.Unschedulable {
+		status += ",SchedulingDisabled"
 	}
-	return containers, readyCount, totalCPUReq, totalCPULim, totalMemReq, totalMemLim
+
+	var allocatable usage
+	allocatable.add(kubeUsage{
+		CPU:    resourceQuantity(kn.Status.Allocatable, kn.Status.Capacity, "cpu"),
+		Memory: resourceQuantity(kn.Status.Allocatable, kn.Status.Capacity, "memory"),
+	})
+
+	return &model.NodeInfo{
+		ID:             firstNonEmpty(kn.Metadata.UID, "node:"+kn.Metadata.Name),
+		Name:           kn.Metadata.Name,
+		Ready:          ready,
+		Status:         status,
+		Warnings:       nodeWarnings(kn),
+		KubeletVersion: kn.Status.NodeInfo.KubeletVersion,
+		Roles:          extractNodeRoles(kn.Metadata.Labels),
+		CreatedAt:      parseTime(kn.Metadata.CreationTimestamp),
+		CPUPercent:     model.Percent(used.cpuMilli, allocatable.cpuMilli),
+		MemPercent:     model.Percent(used.memBytes, allocatable.memBytes),
+		AllocCPUMilli:  allocatable.cpuMilli,
+		AllocMemBytes:  allocatable.memBytes,
+		UsedCPUMilli:   used.cpuMilli,
+		UsedMemBytes:   used.memBytes,
+	}
+}
+
+func describePod(kp kubePod, used usage, now time.Time) model.PodInfo {
+	health := classifyPod(kp, now)
+	containers, requests, limits := parseContainers(kp)
+	vols, hasStorage := parseVolumes(kp)
+	ownerKind, ownerName := resolveOwner(kp)
+	readyCount, count := 0, 0
+	for _, c := range containers {
+		if c.Setup {
+			continue
+		}
+		count++
+		if c.Ready {
+			readyCount++
+		}
+	}
+	return model.PodInfo{
+		ID:              podID(kp),
+		Name:            kp.Metadata.Name,
+		ShortName:       deriveShortName(kp.Metadata.Name, ownerKind, ownerName),
+		NS:              kp.Metadata.Namespace,
+		NodeName:        firstNonEmpty(kp.Spec.NodeName, "unscheduled"),
+		Mode:            health.mode,
+		Status:          health.status,
+		LastExit:        health.lastExit,
+		CPUMilli:        used.cpuMilli,
+		MemBytes:        used.memBytes,
+		CPURequestMilli: requests.cpuMilli,
+		CPULimitMilli:   limits.cpuMilli,
+		MemRequestBytes: requests.memBytes,
+		MemLimitBytes:   limits.memBytes,
+		Restarts:        health.restarts,
+		LastRestartAt:   health.lastRestartAt,
+		CreatedAt:       parseTime(kp.Metadata.CreationTimestamp),
+		PodIP:           kp.Status.PodIP,
+		OwnerKind:       ownerKind,
+		OwnerName:       ownerName,
+		Revision:        firstNonEmpty(kp.Metadata.Labels["pod-template-hash"], kp.Metadata.Labels["controller-revision-hash"]),
+		QoSClass:        kp.Status.QOSClass,
+		ReadyContainers: readyCount,
+		ContainerCount:  count,
+		HasStorage:      hasStorage,
+		Containers:      containers,
+		Volumes:         vols,
+	}
+}
+
+func podID(kp kubePod) string {
+	return firstNonEmpty(kp.Metadata.UID, "pod:"+kp.Metadata.Namespace+"/"+kp.Metadata.Name)
+}
+
+// parseContainers lists the containers that stay running, and adds up what they request and may use.
+// Setup containers are on the list only until they finish.
+func parseContainers(kp kubePod) (containers []model.ContainerInfo, requests, limits usage) {
+	statusByName := make(map[string]kubeContainerStatus)
+	for _, cs := range slices.Concat(kp.Status.InitContainerStatuses, kp.Status.ContainerStatuses) {
+		statusByName[cs.Name] = cs
+	}
+
+	listed := slices.Clone(kp.Spec.Containers)
+	isSetup := make(map[string]bool)
+	for _, c := range kp.Spec.InitContainers {
+		isSetup[c.Name] = c.RestartPolicy != "Always"
+		if !isSetup[c.Name] || isSettingUp(kp) {
+			listed = append(listed, c)
+		}
+	}
+	for _, c := range listed {
+		cs := statusByName[c.Name]
+		request := kubeUsage{CPU: c.Resources.Requests["cpu"], Memory: c.Resources.Requests["memory"]}
+		limit := kubeUsage{CPU: c.Resources.Limits["cpu"], Memory: c.Resources.Limits["memory"]}
+		if !isSetup[c.Name] {
+			requests.add(request)
+			limits.add(limit)
+		}
+
+		var own, ownLimit usage
+		own.add(request)
+		ownLimit.add(limit)
+		var startedAt time.Time
+		if cs.State.Running != nil {
+			startedAt = parseTime(cs.State.Running.StartedAt)
+		}
+		lastRun, earlierRun := describeRuns(cs)
+		containers = append(containers, model.ContainerInfo{
+			Name:            c.Name,
+			Image:           c.Image,
+			Setup:           isSetup[c.Name],
+			Ready:           cs.Ready,
+			State:           containerState(cs),
+			Restarts:        cs.RestartCount,
+			StartedAt:       startedAt,
+			LastRun:         lastRun,
+			EarlierRun:      earlierRun,
+			Ports:           containerPorts(c),
+			CPURequestMilli: own.cpuMilli,
+			CPULimitMilli:   ownLimit.cpuMilli,
+			MemRequestBytes: own.memBytes,
+			MemLimitBytes:   ownLimit.memBytes,
+		})
+	}
+	return containers, requests, limits
+}
+
+func containerState(cs kubeContainerStatus) string {
+	switch {
+	case cs.State.Waiting != nil && cs.State.Waiting.Reason != "":
+		return cs.State.Waiting.Reason
+	case cs.State.Terminated != nil:
+		return firstNonEmpty(formatTerminated(cs.State.Terminated), "Terminated")
+	case cs.State.Running == nil && !cs.Ready:
+		return "Pending"
+	}
+	return "Running"
+}
+
+func containerPorts(c kubeContainer) []int {
+	var ports []int
+	for _, p := range c.Ports {
+		if p.ContainerPort > 0 && !slices.Contains(ports, p.ContainerPort) {
+			ports = append(ports, p.ContainerPort)
+		}
+	}
+	return ports
 }
 
 func parseVolumes(kp kubePod) ([]model.VolumeRef, bool) {
@@ -820,56 +520,6 @@ func extractNodeRoles(labels map[string]string) []string {
 	}
 	sort.Strings(roles)
 	return roles
-}
-
-func parseAgeSec(ts string, now time.Time) int64 {
-	if ts == "" {
-		return 0
-	}
-	t, err := time.Parse(time.RFC3339, ts)
-	if err != nil {
-		return 0
-	}
-	sec := int64(now.Sub(t).Seconds())
-	if sec < 0 {
-		return 0
-	}
-	return sec
-}
-
-func formatTerminated(t *kubeTerminatedState) string {
-	if t == nil {
-		return ""
-	}
-	if t.Reason != "" {
-		return t.Reason
-	}
-	if t.ExitCode != 0 {
-		return fmt.Sprintf("Exit %d", t.ExitCode)
-	}
-	return ""
-}
-
-func isFailureWaitingReason(reason string) bool {
-	switch reason {
-	case "CrashLoopBackOff",
-		"ImagePullBackOff",
-		"ErrImagePull",
-		"CreateContainerConfigError",
-		"CreateContainerError",
-		"InvalidImageName",
-		"RunContainerError",
-		"OOMKilled",
-		"StartError",
-		"PreStartHookError",
-		"ContainerStatusUnknown":
-		return true
-	}
-	lower := strings.ToLower(reason)
-	return strings.Contains(lower, "error") ||
-		strings.Contains(lower, "backoff") ||
-		strings.Contains(lower, "fail") ||
-		strings.Contains(lower, "oom")
 }
 
 func resourceQuantity(alloc, capMap map[string]string, key string) string {

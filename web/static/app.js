@@ -1,29 +1,61 @@
-import { hashUnit } from "./layout.js";
+import { $, el, button, patchChildren } from "./dom.js";
+import { drawerContents, listOf } from "./drawer.js";
+import { ageAt, formatAge, formatCPU, formatMemory, formatMoment, formatPercent, formatShortClock } from "./format.js";
+import { hashUnit, Places } from "./layout.js";
+import { Link } from "./link.js";
+import { LogReader } from "./logs.js";
 import { MicroscopeRenderer } from "./renderer.js";
+import { lastEndedRun } from "./runs.js";
+import {
+	SPEEDS,
+	availableWindows,
+	clusterMarks,
+	fractionAtTime,
+	isInGap,
+	nextPlaybackTime,
+	parseTimeline,
+	stepMark,
+	summarizePeriod,
+	timeAtFraction,
+	timelineWindow,
+} from "./timeline.js";
 
-const $ = (id) => document.getElementById(id);
 const TAU = 2 * Math.PI;
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
 const canvas = $("scope");
-const portraitCanvas = $("portrait");
 const tooltip = $("tooltip");
 const banner = $("banner");
 const drawer = $("drawer");
 const drawerBody = $("drawer-body");
-const renderer = new MicroscopeRenderer(canvas, portraitCanvas);
+const timelineEl = $("timeline");
+const tlTrack = $("tl-track");
+const tlTip = $("tl-tip");
+const renderer = new MicroscopeRenderer(canvas, $("portrait"));
 
-const VEIN_KIND_LABELS = {
-	ingress: "Ingress",
-	loadbalancer: "LoadBalancer",
-	tls: "TLS cert",
-	storage: "Storage",
-	service: "Service",
-	sibling: "Group",
-};
-
+const HELP = $("help").textContent;
 const MIN_ZOOM = 0.75;
 const MAX_ZOOM = 6.0;
+const EVENTS_REFRESH_MS = 8000;
+const TIMELINE_REFRESH_MS = 60_000;
+const PLAYBACK_TICK_MS = 250;
+const AWAY_MIN_MS = 30 * 60_000;
+
+const POD_DEFAULTS = {
+	lastExit: "",
+	podIp: "",
+	ownerKind: "",
+	ownerName: "",
+	qosClass: "",
+	containers: [],
+	volumes: [],
+	services: [],
+	ingresses: [],
+	certificates: [],
+	cpuHistory: [],
+	memHistory: [],
+};
+const NODE_DEFAULTS = { kubeletVersion: "", roles: [], warnings: [], reqCpuMilli: 0, reqMemBytes: 0, cpuHistory: [], memHistory: [] };
 
 const state = {
 	mode: "simulation",
@@ -31,7 +63,20 @@ const state = {
 	simContexts: [],
 	activeContext: { live: "", simulation: "eks" },
 	liveError: "",
+	records: false,
 	snapshot: null,
+	liveSnapshot: null,
+	timelineRaw: null,
+	timeline: null,
+	timelineWindow: null,
+	timelineClusters: [],
+	timelineRangeMs: null,
+	timelineMarkCount: -1,
+	timelineLoadedAt: 0,
+	awaySinceMs: 0,
+	summaryMark: null,
+	replay: null,
+	tlDragging: false,
 	nodes: [],
 	pods: [],
 	podById: new Map(),
@@ -40,54 +85,24 @@ const state = {
 	picked: null,
 	hover: null,
 	playing: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+	stale: false,
 	clock: 0,
 	lastFrame: 0,
-	stream: null,
-	connecting: false,
 	podTraits: new Map(),
+	places: new Map(),
 	drawerOpen: false,
 	drawerTab: "connections",
+	drawerShows: "",
 	eventsCache: new Map(),
-	logsCache: new Map(),
-	selectedContainer: "",
 	cam: { zoom: 1, targetZoom: 1, tx: 0, ty: 0, targetTx: 0, targetTy: 0 },
-	drag: { active: false, moved: false, startX: 0, startY: 0, origTx: 0, origTy: 0 },
+	pointers: new Map(),
+	pointerAt: { x: 0, y: 0 },
+	drag: { moved: false, startX: 0, startY: 0, origTx: 0, origTy: 0 },
 };
 
-function formatCPU(milli) {
-	if (milli == null) return "—";
-	if (milli >= 10000) return `${(milli / 1000).toFixed(1)} cores`;
-	return `${milli}m`;
-}
-
-function formatMemory(bytes) {
-	if (bytes == null) return "—";
-	if (bytes === 0) return "0 MiB";
-	const mib = bytes / (1024 * 1024);
-	if (mib >= 1024) return `${(mib / 1024).toFixed(1)} GiB`;
-	if (mib >= 1) return `${Math.round(mib)} MiB`;
-	return `${Math.max(1, Math.round(bytes / 1024))} KiB`;
-}
-
-function formatPercent(val) {
-	return val == null ? "—" : `${val}%`;
-}
-
-function formatAge(sec) {
-	if (!sec || sec < 0) return "—";
-	if (sec < 60) return `${sec}s`;
-	const mins = Math.floor(sec / 60);
-	if (mins < 60) return `${mins}m`;
-	const hrs = Math.floor(mins / 60);
-	if (hrs < 48) return `${hrs}h`;
-	return `${Math.floor(hrs / 24)}d`;
-}
-
-function shortImage(img) {
-	if (!img) return "—";
-	const parts = img.split("/");
-	return parts[parts.length - 1];
-}
+const link = new Link({ onSnapshot: receiveLiveSnapshot, onChange: showLink });
+const logReader = new LogReader({ read: readLog, onChange: redrawLiveTab });
+const seenLogs = new WeakSet();
 
 function getPodTraits(id) {
 	let t = state.podTraits.get(id);
@@ -169,6 +184,10 @@ function zoomAt(screenX, screenY, factor) {
 	updateZoomPill();
 }
 
+function zoomCenter(factor) {
+	zoomAt(renderer.width * 0.5, renderer.height * 0.5, factor);
+}
+
 function focusCameraOn(item) {
 	if (!item || state.cam.targetZoom <= 1.05) return;
 	const wx = item.node ? item.cx : item.x;
@@ -232,313 +251,254 @@ function updatePlayButton() {
 	btn.setAttribute("aria-label", btn.title);
 }
 
-function updateStateButton() {
+// Shows how fresh the picture is. Stale cells stop moving and fade, so they never pass for live ones.
+function showLink() {
 	const btn = $("state");
-	const hasLive = state.liveContexts.length > 0;
-	btn.classList.remove("live", "connecting");
-
-	if (state.mode === "live") {
-		if (state.connecting) {
-			btn.textContent = "Connecting";
-			btn.classList.add("connecting");
-		} else {
-			btn.textContent = "Live";
-			btn.classList.add("live");
-		}
+	const live = state.mode === "live";
+	if (live && state.replay) {
+		setText(btn, "Replay");
+		btn.className = "state replay";
 		btn.disabled = false;
-		btn.title = "Switch to simulation clusters";
-	} else {
-		btn.textContent = "Simulation";
-		btn.disabled = !hasLive;
-		btn.title = hasLive ? "Switch to live Kubernetes cluster" : state.liveError || "No kubeconfig contexts detected";
+		btn.title = "Return to live cluster";
+		state.stale = false;
+		$("view").classList.remove("stale");
+		showBanner(state.replay.error || "");
+		return;
 	}
+	const status = live ? link.describe() : { state: "simulation", label: "Simulation", note: "" };
+	setText(btn, status.label);
+	btn.className = `state ${status.state}`;
+	btn.disabled = !live && state.liveContexts.length === 0;
+	btn.title = live ? "Switch to simulation clusters" : btn.disabled ? state.liveError || "No kubeconfig contexts detected" : "Switch to live Kubernetes cluster";
+
+	const wasStale = state.stale;
+	state.stale = status.state === "stale";
+	$("view").classList.toggle("stale", state.stale);
+	showBanner(status.note);
+	if (state.stale && !wasStale) announce(status.note);
+	if (wasStale && status.state === "live") announce("Live again.");
+}
+
+function showBanner(note) {
+	setText(banner, note);
+	banner.hidden = !note;
+}
+
+function setText(node, text) {
+	if (node.textContent !== text) node.textContent = text;
+}
+
+// Speaks through the hidden status line, so screen readers hear changes and not every refresh.
+function announce(text) {
+	setText($("announce"), text);
 }
 
 function renderTabs() {
 	const nav = $("tabs");
-	nav.replaceChildren();
 	const list = state.mode === "live" ? state.liveContexts : state.simContexts;
-	const activeId = state.activeContext[state.mode];
+	const active = state.activeContext[state.mode];
 	nav.setAttribute("aria-label", state.mode === "live" ? "Live clusters" : "Simulated clusters");
 
-	for (const item of list) {
-		const btn = document.createElement("button");
-		btn.type = "button";
-		btn.textContent = item.label;
-		btn.title = item.cluster;
-		btn.setAttribute("aria-pressed", String(item.id === activeId));
-		btn.addEventListener("click", () => {
-			if (state.activeContext[state.mode] === item.id && state.snapshot?.contextId === item.id) return;
-			selectContext(state.mode, item.id);
-		});
-		nav.appendChild(btn);
+	const tabs = list.map((item) => {
+		const btn = button("", item.label);
+		btn.title = item.id;
+		btn.setAttribute("aria-pressed", String(item.id === active));
+		btn.addEventListener("click", () => openContext(item.id));
+		return btn;
+	});
+	nav.replaceChildren(...tabs);
+	if (state.mode !== "live" || nav.scrollWidth <= nav.clientWidth + 1) return;
+
+	const menu = el("select", "cluster-menu", ...list.map((item) => el("option", "", item.label)));
+	list.forEach((item, i) => {
+		menu.options[i].value = item.id;
+	});
+	menu.value = active;
+	menu.setAttribute("aria-label", "Cluster");
+	menu.addEventListener("change", () => openContext(menu.value));
+	nav.replaceChildren(menu);
+}
+
+function openContext(id) {
+	if (state.activeContext[state.mode] === id && state.snapshot?.contextId === id) return;
+	selectContext(state.mode, id);
+}
+
+function placesFor(snap) {
+	const key = `${state.mode}|${snap.contextId}`;
+	if (!state.places.has(key)) state.places.set(key, new Places());
+	return state.places.get(key);
+}
+
+function nodeTrouble(node) {
+	if (node.virtualGroup) return "";
+	return node.ready ? node.warnings.join(", ") : "NotReady";
+}
+
+function receiveLiveSnapshot(snap) {
+	state.liveSnapshot = snap;
+	if (state.mode === "live" && state.records) {
+		const markCount = snap.markCount || 0;
+		const age = Date.now() - state.timelineLoadedAt;
+		const needsFirst = !state.timeline?.spans.length && age > 4000;
+		if (!state.timelineRaw || markCount !== state.timelineMarkCount || age > TIMELINE_REFRESH_MS || needsFirst) {
+			state.timelineMarkCount = markCount;
+			loadTimeline(snap.contextId);
+		} else {
+			refreshTimelineView();
+		}
+	}
+	if (!state.replay) {
+		applySnapshot(snap);
 	}
 }
 
-function applySnapshot(snap, preserveSelection = true) {
-	const prevId = preserveSelection && state.picked ? state.picked.id : null;
-
-	state.snapshot = snap;
-	state.connecting = false;
-	banner.hidden = true;
-	updateStateButton();
-
-	const nodes = [];
-	const pods = [];
-	const podById = new Map();
-	const problems = [];
-
-	snap.nodes.forEach((rawNode, index) => {
-		const node = {
-			id: rawNode.id,
-			skinIndex: index,
-			name: rawNode.name,
-			ready: rawNode.ready,
-			status: rawNode.status,
-			kubeletVersion: rawNode.kubeletVersion || "",
-			roles: rawNode.roles || [],
-			ageSec: rawNode.ageSec || 0,
-			cpuPercent: rawNode.cpuPercent,
-			memPercent: rawNode.memPercent,
-			allocCpuMilli: rawNode.allocCpuMilli,
-			allocMemBytes: rawNode.allocMemBytes,
-			usedCpuMilli: rawNode.usedCpuMilli,
-			usedMemBytes: rawNode.usedMemBytes,
-			reqCpuMilli: rawNode.reqCpuMilli || 0,
-			reqMemBytes: rawNode.reqMemBytes || 0,
-			podsReady: rawNode.podsReady,
-			podsTotal: rawNode.podsTotal,
-			virtualGroup: !!rawNode.virtualGroup,
-			cpuHistory: rawNode.cpuHistory || [],
-			memHistory: rawNode.memHistory || [],
-			pods: [],
-			x: 0,
-			y: 0,
-			r: 0,
-			tx: 0,
-			ty: 0,
-			hit: null,
-		};
-
-		for (const rawPod of rawNode.pods || []) {
-			const traits = getPodTraits(rawPod.id);
-			const pod = {
-				id: rawPod.id,
-				name: rawPod.name,
-				shortName: rawPod.shortName || rawPod.name,
-				ns: rawPod.ns,
-				nodeName: rawPod.nodeName,
-				node,
-				mode: rawPod.mode,
-				status: rawPod.status,
-				lastExit: rawPod.lastExit || "",
-				cpuMilli: rawPod.cpuMilli,
-				memBytes: rawPod.memBytes,
-				cpuRequestMilli: rawPod.cpuRequestMilli,
-				cpuLimitMilli: rawPod.cpuLimitMilli,
-				memRequestBytes: rawPod.memRequestBytes,
-				memLimitBytes: rawPod.memLimitBytes,
-				restarts: rawPod.restarts,
-				ageSec: rawPod.ageSec || 0,
-				podIp: rawPod.podIp || "",
-				ownerKind: rawPod.ownerKind || "",
-				ownerName: rawPod.ownerName || "",
-				qosClass: rawPod.qosClass || "",
-				readyContainers: rawPod.readyContainers || 0,
-				containerCount: rawPod.containerCount || 1,
-				hasIngress: !!rawPod.hasIngress,
-				hasLoadBalancer: !!rawPod.hasLoadBalancer,
-				hasStorage: !!rawPod.hasStorage,
-				containers: rawPod.containers || [],
-				volumes: rawPod.volumes || [],
-				services: rawPod.services || [],
-				ingresses: rawPod.ingresses || [],
-				certificates: rawPod.certificates || [],
-				cpuHistory: rawPod.cpuHistory || [],
-				memHistory: rawPod.memHistory || [],
-				phase: traits.phase,
-				rot: traits.rot,
-				tilt: traits.tilt,
-				tone: traits.tone,
-				vr: traits.vr,
-				x: 0,
-				y: 0,
-				r: 0,
-				cx: 0,
-				cy: 0,
-				cr: 0,
-			};
-			node.pods.push(pod);
-			pods.push(pod);
-			podById.set(pod.id, pod);
-			if (pod.mode > 0) {
-				problems.push(pod);
-			}
-		}
-		nodes.push(node);
+function applySnapshot(snap, { selectId = "" } = {}) {
+	const nodes = snap.nodes.map((raw) => {
+		const node = { ...NODE_DEFAULTS, ...raw, hit: null };
+		node.trouble = nodeTrouble(node);
+		node.pods = raw.pods.map((p) => ({ ...POD_DEFAULTS, ...p, ...getPodTraits(p.id), node }));
+		return node;
 	});
+	const pods = nodes.flatMap((n) => n.pods);
+	const podById = new Map(pods.map((p) => [p.id, p]));
+	const findById = (id) => (id ? podById.get(id) || nodes.find((n) => n.id === id) || null : null);
+	const findAgain = (item) => item && findById(item.id);
 
-	problems.sort((a, b) => b.mode - a.mode);
-	state.nodes = nodes;
-	state.pods = pods;
-	state.podById = podById;
-	state.edges = snap.edges || [];
-	state.problems = problems;
-	state.hover = null;
-	tooltip.hidden = true;
+	const before = { problems: state.problems.length, status: state.picked?.status, pickedId: state.picked?.id };
+	const attention = [...nodes.filter((n) => n.trouble), ...pods.filter((p) => p.mode === 2), ...pods.filter((p) => p.mode === 1)];
+	const isUpdate = state.snapshot !== null;
+	Object.assign(state, { snapshot: snap, nodes, pods, podById, edges: snap.edges || [], problems: attention });
 
+	placesFor(snap).settle(nodes, snap.source !== "simulation");
+	placeNodes();
+	showCounts(snap);
+
+	state.picked = findById(selectId) || findAgain(state.picked) || firstPick(snap);
+	if (state.picked?.id !== before.pickedId) logReader.reset();
+	state.hover = findAgain(state.hover);
+	showTooltip();
+	renderInspector();
+
+	if (!isUpdate || state.replay) return;
+	if (state.picked && before.status !== undefined && before.status !== state.picked.status) {
+		announce(`${state.picked.name} is now ${state.picked.status}.`);
+	} else if (before.problems !== attention.length) {
+		announce(attentionLabel());
+	}
+}
+
+function firstPick(snap) {
+	// In live healthy clusters, default to an edge gateway pod (like traefik) so veins appear immediately.
+	const gateway = snap.source === "simulation" ? null : state.pods.find((p) => p.hasLoadBalancer);
+	return state.problems.find((p) => p.node) || state.problems[0] || gateway || state.pods[0] || state.nodes[0] || null;
+}
+
+function placeNodes() {
+	if (!renderer.fit() || !state.snapshot) return;
+	placesFor(state.snapshot).layoutNodes(state.nodes, renderer.width, renderer.height, renderer.small);
+}
+
+function attentionLabel() {
+	const count = state.problems.length;
+	return `${count} ${state.problems.some((p) => !p.node) ? (count === 1 ? "needs attention" : "need attention") : "not ready"}`;
+}
+
+function showCounts(snap) {
 	$("stats").hidden = false;
-	const title = snap.distro && snap.source === "live" ? `${snap.clusterName} · ${snap.distro}` : snap.clusterName;
-	$("cluster").textContent = title;
-	$("nodes").textContent = String(snap.nodeCount);
-	$("nodes-label").textContent = snap.nodeCount === 1 ? "node" : "nodes";
-	$("count").textContent = `${snap.podsReady} / ${snap.podsTotal}`;
+	setText($("cluster"), snap.distro && snap.source !== "simulation" ? `${snap.clusterName} · ${snap.distro}` : snap.clusterName);
+	setText($("nodes"), String(snap.nodeCount));
+	setText($("nodes-label"), snap.nodeCount === 1 ? "node" : "nodes");
+	setText($("count"), `${snap.podsReady} / ${snap.podsTotal}`);
+	const clear = state.problems.length === 0;
+	setText($("acount"), clear ? attentionLabel() : `${attentionLabel()} ›`);
+	$("alerts").disabled = clear;
+	$("alerts").classList.toggle("clear", clear);
 
-	const alertsBtn = $("alerts");
-	if (problems.length > 0) {
-		$("acount").textContent = `${problems.length} not ready ›`;
-		alertsBtn.disabled = false;
-		alertsBtn.classList.remove("clear");
-	} else {
-		$("acount").textContent = "0 not ready";
-		alertsBtn.disabled = true;
-		alertsBtn.classList.add("clear");
-	}
-
-	let nextPicked = null;
-	if (prevId) {
-		nextPicked = podById.get(prevId) || nodes.find((n) => n.id === prevId) || null;
-	}
-	if (!nextPicked) {
-		// In live healthy clusters, default to an edge gateway pod (like traefik) so veins appear immediately.
-		nextPicked =
-			problems[0] ||
-			(snap.source === "live" ? pods.find((p) => p.hasLoadBalancer) : null) ||
-			pods[0] ||
-			nodes[0] ||
-			null;
-	}
-	state.picked = nextPicked;
-
-	renderer.rebuildBackdrop(state.nodes, snap.source === "live");
-	inspect(state.picked);
+	const missing = snap.missing || [];
+	setText($("help"), missing.length > 0 ? `Can't read ${listOf(missing.map((m) => m.source))}` : HELP);
+	$("help").title = missing.map((m) => `${m.source}: ${m.reason}`).join("\n");
 }
 
 function getEdgesForPod(pod) {
-	if (!pod || !pod.node) return [];
+	if (!pod?.node) return [];
 	return state.edges.filter((e) => e.fromPodId === pod.id || e.toPodId === pod.id);
 }
 
-function inspect(item) {
-	const changed = state.picked?.id !== item?.id;
+function select(item) {
+	if (state.picked?.id !== item?.id) logReader.reset();
 	state.picked = item;
-	if (changed) {
-		state.selectedContainer = item?.containers?.[0]?.name || "";
-	}
+	renderInspector();
+	if (item) announce(`${item.name}, ${item.node ? item.status : item.trouble || item.status}`);
+}
 
-	const metricsEl = $("metrics");
-	metricsEl.replaceChildren();
-
-	if (!item) {
-		$("path").textContent = "No workloads";
-		$("kind").textContent = "Cluster";
-		$("status").textContent = "Empty";
-		$("status").className = "";
-		$("prev").disabled = true;
-		$("next").disabled = true;
-		$("details-label").textContent = "Details";
-		renderer.drawPortrait(null);
-		redrawFrame();
-		if (state.drawerOpen) renderDrawer();
-		return;
-	}
-
-	const isPod = !!item.node;
-	const isWarn = isPod ? item.mode === 2 : !item.ready;
-
-	$("path").textContent = item.name;
-	$("kind").textContent = isPod ? item.ns : item.virtualGroup ? "Pending" : "Node";
-	$("status").textContent = item.status;
-	$("status").className = isWarn ? "warn" : "";
-
-	let stats;
-	if (isPod) {
-		if (item.mode === 2) {
-			stats = [
-				["Node", item.nodeName || "—", ""],
-				["Last exit", item.lastExit || "—", ""],
-				["Restarts", String(item.restarts), ""],
-			];
-		} else {
-			const cpuSub = item.cpuMilli != null && item.cpuLimitMilli ? ` / ${formatCPU(item.cpuLimitMilli)}` : "";
-			const memSub = item.memBytes != null && item.memLimitBytes ? ` / ${formatMemory(item.memLimitBytes)}` : "";
-			stats = [
-				["Node", item.nodeName || "—", ""],
-				["CPU", formatCPU(item.cpuMilli), cpuSub],
-				["Memory", formatMemory(item.memBytes), memSub],
-				["Restarts", String(item.restarts), ""],
-			];
-		}
-	} else {
-		stats = [
-			["Pods ready", `${item.podsReady} / ${item.podsTotal}`, ""],
-			["CPU", formatPercent(item.cpuPercent), ""],
-			["Memory", formatPercent(item.memPercent), ""],
-			["Age", formatAge(item.ageSec), ""],
+function inspectorStats(item) {
+	const moment = state.snapshot.updatedAt;
+	if (!item.node) {
+		return [
+			["Pods ready", `${item.podsReady} / ${item.podsTotal}`],
+			["CPU", formatPercent(item.cpuPercent)],
+			["Memory", formatPercent(item.memPercent)],
+			["Age", formatAge(ageAt(moment, item.createdAt))],
 		];
 	}
-
-	for (const [key, val, sub] of stats) {
-		const cell = document.createElement("div");
-		const k = document.createElement("small");
-		const v = document.createElement("b");
-		k.textContent = key;
-		v.textContent = val;
-		if (sub) {
-			const dim = document.createElement("span");
-			dim.className = "dim";
-			dim.textContent = sub;
-			v.append(dim);
-		}
-		cell.append(k, v);
-		metricsEl.appendChild(cell);
+	const lastRestart = item.lastRestartAt ? ` · ${formatAge(ageAt(moment, item.lastRestartAt))} ago` : "";
+	const restarts = ["Restarts", String(item.restarts), lastRestart, lastEndedRun(item) ? "why-restarted" : ""];
+	if (item.mode === 2) {
+		return [["Node", item.nodeName || "—"], ["Last exit", item.lastExit || "—"], restarts];
 	}
+	return [
+		["Node", item.nodeName || "—"],
+		["CPU", formatCPU(item.cpuMilli), item.cpuMilli != null && item.cpuLimitMilli ? ` / ${formatCPU(item.cpuLimitMilli)}` : ""],
+		["Memory", formatMemory(item.memBytes), item.memBytes != null && item.memLimitBytes ? ` / ${formatMemory(item.memLimitBytes)}` : ""],
+		restarts,
+	];
+}
 
-	const linkCount = isPod ? getEdgesForPod(item).length : item.pods.length;
-	$("details-label").textContent = isPod && linkCount > 0 ? `Details · ${linkCount}` : "Details";
+function renderInspector() {
+	const item = state.picked;
+	const isPod = !!item?.node;
+	setText($("path"), item ? item.name : "No workloads");
+	setText($("kind"), !item ? "Cluster" : isPod ? item.ns : item.virtualGroup ? "Pending" : "Node");
+	setText($("status"), !item ? "Empty" : (!isPod && item.trouble) || item.status);
+	$("status").className = item && (isPod ? item.mode === 2 : item.trouble || !item.ready) ? "warn" : "";
 
-	const pool = isPod ? state.pods : state.nodes;
-	const canPage = pool.length > 1;
+	const stats = item ? inspectorStats(item) : [];
+	patchChildren(
+		$("metrics"),
+		stats.map(([label, value, detail, action]) => {
+			const text = el("b", "", value, detail ? el("span", "dim", detail) : null);
+			if (!action) return el("div", "", el("small", "", label), text);
+			const btn = button("stat-link", text);
+			btn.id = action;
+			btn.title = "Show why it restarted";
+			return el("div", "", el("small", "", label), btn);
+		}),
+	);
+
+	const linkCount = getEdgesForPod(item).length;
+	setText($("details-label"), linkCount > 0 ? `Details · ${linkCount}` : "Details");
+	const canPage = item && (isPod ? state.pods : state.nodes).length > 1;
 	$("prev").disabled = !canPage;
 	$("next").disabled = !canPage;
 
 	renderer.drawPortrait(item);
 	redrawFrame();
-
 	if (state.drawerOpen) {
 		renderDrawer();
-		if (state.drawerTab === "live") {
-			loadEventsFor(item);
-		}
+		if (state.drawerTab === "live") loadEvents(item);
 	}
 }
 
 function setDrawerOpen(open) {
 	state.drawerOpen = open;
 	drawer.hidden = !open;
-	$("app").classList.toggle("drawer-open", open);
 	$("details-btn").setAttribute("aria-expanded", String(open));
-	if (open) {
-		renderDrawer();
-		if (state.drawerTab === "live" && state.picked) {
-			loadEventsFor(state.picked);
-		}
-	}
-	requestAnimationFrame(() => {
-		if (state.nodes.length > 0 && renderer.rebuildBackdrop(state.nodes, state.mode === "live")) {
-			redrawFrame();
-		}
-	});
+	renderInspector();
+}
+
+function toggleDrawer() {
+	setDrawerOpen(!state.drawerOpen);
 }
 
 function setDrawerTab(tab) {
@@ -546,473 +506,497 @@ function setDrawerTab(tab) {
 	for (const btn of drawer.querySelectorAll(".drawer-tabs button")) {
 		btn.setAttribute("aria-selected", String(btn.dataset.tab === tab));
 	}
-	renderDrawer();
-	if (tab === "live" && state.picked) {
-		loadEventsFor(state.picked);
-	}
+	renderInspector();
+}
+
+function cacheKey(item) {
+	return [state.mode, state.activeContext[state.mode], item.id].join("|");
 }
 
 function renderDrawer() {
-	drawerBody.replaceChildren();
 	const item = state.picked;
-	if (!item) {
-		drawerBody.append(el("p", "drawer-empty", "Select a pod or node to inspect its connections, spec, and telemetry."));
-		return;
-	}
-	if (state.drawerTab === "connections") {
-		renderConnectionsTab(item);
-	} else if (state.drawerTab === "spec") {
-		renderSpecTab(item);
-	} else {
-		renderLiveTab(item);
-	}
-}
-
-function renderConnectionsTab(item) {
-	const grid = el("div", "drawer-grid");
-	if (!item.node) {
-		// Node view: show node-level edge count and direct workload jumps.
-		const sec = el("div", "drawer-section");
-		sec.append(el("h3", "", `Workloads on ${item.name} (${item.pods.length})`));
-		const list = el("div", "vein-list");
-		for (const p of item.pods.slice(0, 12)) {
-			const btn = document.createElement("button");
-			btn.type = "button";
-			btn.className = "vein-item";
-			const left = el("span", "vein-left");
-			left.append(el("i", `vein-dot ${p.hasLoadBalancer ? "loadbalancer" : p.hasIngress ? "ingress" : p.hasStorage ? "storage" : "sibling"}`));
-			left.append(el("span", "vein-name", `${p.ns} / ${p.shortName}`));
-			btn.append(left, el("span", "vein-meta", `${formatCPU(p.cpuMilli)} · ${formatMemory(p.memBytes)}`));
-			btn.addEventListener("click", () => inspect(p));
-			list.append(btn);
-		}
-		sec.append(list);
-		grid.append(sec);
-		drawerBody.append(grid);
-		return;
-	}
-
-	const edges = getEdgesForPod(item);
-	const veinsSec = el("div", "drawer-section");
-	veinsSec.append(el("h3", "", `Capillary veins (${edges.length})`));
-	if (edges.length === 0) {
-		veinsSec.append(el("p", "drawer-empty", "No direct Ingress, LoadBalancer, certificate, or storage links detected."));
-	} else {
-		const list = el("div", "vein-list");
-		for (const e of edges) {
-			const outgoing = e.fromPodId === item.id;
-			const otherId = outgoing ? e.toPodId : e.fromPodId;
-			const other = state.podById.get(otherId);
-			if (!other) continue;
-
-			const btn = document.createElement("button");
-			btn.type = "button";
-			btn.className = "vein-item";
-			const left = el("span", "vein-left");
-			left.append(el("i", `vein-dot ${e.kind}`));
-			const dir = outgoing ? "to " : "from ";
-			left.append(el("span", "vein-name", `${dir}${other.shortName}`));
-			const kindText = VEIN_KIND_LABELS[e.kind] || e.kind;
-			btn.append(left, el("span", "vein-meta", `${kindText} · ${e.label}`));
-			btn.addEventListener("click", () => {
-				inspect(other);
-				focusCameraOn(other);
-			});
-			list.append(btn);
-		}
-		veinsSec.append(list);
-	}
-	grid.append(veinsSec);
-
-	const resSec = el("div", "drawer-section");
-	resSec.append(el("h3", "", "Network, storage, and config"));
-	const chips = el("div", "chip-list");
-
-	for (const ing of item.ingresses) {
-		const a = document.createElement("a");
-		a.className = "chip";
-		a.href = `${ing.tls ? "https" : "http"}://${ing.host}`;
-		a.target = "_blank";
-		a.rel = "noreferrer";
-		a.append(document.createTextNode(ing.host), el("small", "", ing.tls ? "HTTPS" : "HTTP"));
-		chips.append(a);
-	}
-	for (const svc of item.services) {
-		const chip = el("span", "chip");
-		const ip = svc.externalIp || svc.clusterIp || "";
-		const ports = (svc.ports || []).slice(0, 2).join(",");
-		chip.append(document.createTextNode(`svc/${svc.name}`), el("small", "", `${svc.type} ${ip} ${ports}`.trim()));
-		chips.append(chip);
-	}
-	for (const cert of item.certificates) {
-		const chip = el("span", "chip");
-		chip.append(document.createTextNode(`cert/${cert.name}`), el("small", "", cert.ready ? "Ready" : "Pending"));
-		chips.append(chip);
-	}
-	for (const vol of item.volumes) {
-		const chip = el("span", "chip");
-		const tag = vol.kind === "pvc" ? `pvc/${vol.name}` : vol.kind === "configMap" ? `cm/${vol.name}` : `${vol.kind}/${vol.name}`;
-		const meta = [vol.capacity, vol.storageClass].filter(Boolean).join(" · ");
-		chip.append(document.createTextNode(tag), ...(meta ? [el("small", "", meta)] : []));
-		chips.append(chip);
-	}
-	if (chips.childElementCount === 0) {
-		resSec.append(el("p", "drawer-empty", "No services, ingresses, or mounted volumes attached."));
-	} else {
-		resSec.append(chips);
-	}
-	grid.append(resSec);
-	drawerBody.append(grid);
-}
-
-function renderSpecTab(item) {
-	if (!item.node) {
-		const facts = el("div", "spec-facts");
-		facts.append(
-			makeFact("Kubelet", item.kubeletVersion || "—"),
-			makeFact("Roles", item.roles.length ? item.roles.join(", ") : "worker"),
-			makeFact("Allocatable CPU", formatCPU(item.allocCpuMilli)),
-			makeFact("Allocatable memory", formatMemory(item.allocMemBytes)),
-			makeFact("Requested CPU", formatCPU(item.reqCpuMilli)),
-			makeFact("Requested memory", formatMemory(item.reqMemBytes)),
-		);
-		drawerBody.append(facts);
-
-		const topSec = el("div", "drawer-section");
-		topSec.append(el("h3", "", "Top pods by memory"));
-		const sorted = [...item.pods].sort((a, b) => (b.memBytes || 0) - (a.memBytes || 0)).slice(0, 6);
-		const list = el("div", "vein-list");
-		for (const p of sorted) {
-			const btn = document.createElement("button");
-			btn.type = "button";
-			btn.className = "vein-item";
-			btn.append(
-				el("span", "vein-name", `${p.ns} / ${p.shortName}`),
-				el("span", "vein-meta", `${formatMemory(p.memBytes)} · ${formatCPU(p.cpuMilli)} · ${p.restarts} restarts`),
-			);
-			btn.addEventListener("click", () => inspect(p));
-			list.append(btn);
-		}
-		topSec.append(list);
-		drawerBody.append(topSec);
-		return;
-	}
-
-	const facts = el("div", "spec-facts");
-	const owner = item.ownerKind ? `${item.ownerKind} / ${item.ownerName}` : "Standalone pod";
-	facts.append(
-		makeFact("Owner", owner),
-		makeFact("Pod IP", item.podIp || "—"),
-		makeFact("Containers", `${item.readyContainers} / ${item.containerCount}`),
-		makeFact("QoS", item.qosClass || "—"),
-		makeFact("Age", formatAge(item.ageSec)),
-	);
-	drawerBody.append(facts);
-
-	for (const c of item.containers) {
-		const row = el("div", "container-row");
-		const head = el("div", "container-head");
-		const left = el("span", "");
-		left.append(document.createTextNode(c.name + " "));
-		const st = el("span", "");
-		st.id = "";
-		st.style.color = c.ready ? "#ff8e94" : "#ffbf75";
-		st.textContent = `· ${c.state}`;
-		left.append(st);
-
-		const ports = c.ports?.length ? ` · ports ${c.ports.join(", ")}` : "";
-		head.append(left, el("span", "container-image", `${shortImage(c.image)}${ports}`));
-		row.append(head);
-
-		const meters = el("div", "meters");
-		const cpuUse = item.containers.length === 1 ? item.cpuMilli : null;
-		const memUse = item.containers.length === 1 ? item.memBytes : null;
-		meters.append(
-			makeMeter("CPU", cpuUse, c.cpuRequestMilli, c.cpuLimitMilli, formatCPU),
-			makeMeter("Memory", memUse, c.memRequestBytes, c.memLimitBytes, formatMemory),
-		);
-		row.append(meters);
-		drawerBody.append(row);
-	}
-}
-
-function renderLiveTab(item) {
-	const sparkGrid = el("div", "spark-grid");
-	if (item.node) {
-		sparkGrid.append(
-			makeSparkCard("CPU history", item.cpuHistory, formatCPU(item.cpuMilli), item.cpuLimitMilli ? `limit ${formatCPU(item.cpuLimitMilli)}` : "no limit", item.cpuLimitMilli),
-			makeSparkCard("Memory history", item.memHistory, formatMemory(item.memBytes), item.memLimitBytes ? `limit ${formatMemory(item.memLimitBytes)}` : "no limit", item.memLimitBytes),
-		);
-	} else {
-		sparkGrid.append(
-			makeSparkCard("Node CPU %", item.cpuHistory, formatPercent(item.cpuPercent), "rolling samples", 100),
-			makeSparkCard("Node memory %", item.memHistory, formatPercent(item.memPercent), "rolling samples", 100),
-		);
-	}
-	drawerBody.append(sparkGrid);
-
-	const evSec = el("div", "drawer-section");
-	evSec.append(el("h3", "", "Recent Kubernetes events"));
-	const evKey = `${state.mode}|${state.activeContext[state.mode]}|${item.id}`;
-	const evState = state.eventsCache.get(evKey);
-	if (!evState || evState.loading) {
-		evSec.append(el("p", "drawer-empty", "Loading events…"));
-	} else if (evState.error) {
-		evSec.append(el("p", "drawer-empty", evState.error));
-	} else if (evState.events.length === 0) {
-		evSec.append(el("p", "drawer-empty", "No recent events recorded for this object."));
-	} else {
-		const list = el("div", "event-list");
-		for (const ev of evState.events.slice(0, 8)) {
-			const row = el("div", `event-row${ev.type === "Warning" ? " warn" : ""}`);
-			row.append(
-				el("span", "event-age", ev.count > 1 ? `${formatAge(ev.ageSec)} ×${ev.count}` : formatAge(ev.ageSec)),
-				el("span", "event-reason", ev.reason),
-				el("span", "event-msg", ev.message),
-			);
-			list.append(row);
-		}
-		evSec.append(list);
-	}
-	drawerBody.append(evSec);
-
-	if (item.node) {
-		const logSec = el("div", "drawer-section");
-		const bar = el("div", "logs-bar");
-		bar.append(el("h3", "", "Container logs"));
-		const controls = el("div", "logs-controls");
-
-		if (item.containers.length > 1) {
-			const sel = document.createElement("select");
-			for (const c of item.containers) {
-				const opt = document.createElement("option");
-				opt.value = c.name;
-				opt.textContent = c.name;
-				opt.selected = c.name === state.selectedContainer;
-				sel.append(opt);
-			}
-			sel.addEventListener("change", () => {
-				state.selectedContainer = sel.value;
-				loadLogsFor(item, true);
-			});
-			controls.append(sel);
-		}
-
-		const containerName = state.selectedContainer || item.containers[0]?.name || "";
-		const logKey = `${evKey}|${containerName}`;
-		const logState = state.logsCache.get(logKey);
-
-		const loadBtn = document.createElement("button");
-		loadBtn.type = "button";
-		loadBtn.textContent = logState && !logState.loading ? "Refresh" : "Load last 60 lines";
-		loadBtn.addEventListener("click", () => loadLogsFor(item, true));
-		controls.append(loadBtn);
-		bar.append(controls);
-		logSec.append(bar);
-
-		if (logState?.loading) {
-			logSec.append(el("p", "drawer-empty", "Fetching container logs…"));
-		} else if (logState?.error) {
-			logSec.append(el("p", "drawer-empty", logState.error));
-		} else if (logState?.lines) {
-			const pre = el("pre", "log-pre", logState.lines.length ? logState.lines.join("\n") : "(no log output)");
-			logSec.append(pre);
-		}
-		drawerBody.append(logSec);
-	}
-}
-
-async function loadEventsFor(item) {
-	const ctx = state.activeContext[state.mode];
-	const key = `${state.mode}|${ctx}|${item.id}`;
-	const existing = state.eventsCache.get(key);
-	if (existing && Date.now() - existing.ts < 8000) return;
-
-	state.eventsCache.set(key, { loading: true, events: [], ts: Date.now() });
-	if (state.drawerOpen && state.drawerTab === "live") renderDrawer();
-
-	const kind = item.node ? "Pod" : "Node";
-	const ns = item.node ? item.ns : "";
-	const url = `/api/events?source=${encodeURIComponent(state.mode)}&context=${encodeURIComponent(ctx)}&namespace=${encodeURIComponent(ns)}&kind=${kind}&name=${encodeURIComponent(item.name)}`;
-	try {
-		const res = await fetch(url);
-		const data = await res.json();
-		if (!res.ok) throw new Error(data.error || "failed to load events");
-		state.eventsCache.set(key, { loading: false, events: data.events || [], ts: Date.now() });
-	} catch (err) {
-		state.eventsCache.set(key, { loading: false, events: [], error: err.message, ts: Date.now() });
-	}
-	if (state.drawerOpen && state.drawerTab === "live" && state.picked?.id === item.id) {
-		renderDrawer();
-	}
-}
-
-async function loadLogsFor(item, force = false) {
-	if (!item?.node) return;
-	const ctx = state.activeContext[state.mode];
-	const container = state.selectedContainer || item.containers[0]?.name || "";
-	const key = `${state.mode}|${ctx}|${item.id}|${container}`;
-	if (!force && state.logsCache.has(key)) return;
-
-	state.logsCache.set(key, { loading: true });
-	if (state.drawerOpen && state.drawerTab === "live") renderDrawer();
-
-	const url = `/api/logs?source=${encodeURIComponent(state.mode)}&context=${encodeURIComponent(ctx)}&namespace=${encodeURIComponent(item.ns)}&pod=${encodeURIComponent(item.name)}&container=${encodeURIComponent(container)}&tail=60`;
-	try {
-		const res = await fetch(url);
-		const data = await res.json();
-		if (!res.ok) throw new Error(data.error || "failed to load logs");
-		state.logsCache.set(key, { loading: false, lines: data.lines || [] });
-	} catch (err) {
-		state.logsCache.set(key, { loading: false, error: err.message });
-	}
-	if (state.drawerOpen && state.drawerTab === "live" && state.picked?.id === item.id) {
-		renderDrawer();
-	}
-}
-
-function makeFact(label, value) {
-	const d = el("div", "spec-fact");
-	d.append(el("small", "", label), el("b", "", value));
-	return d;
-}
-
-function makeMeter(label, used, req, lim, fmt) {
-	const wrap = el("div", "");
-	const head = el("div", "meter-label");
-	const detail = [
-		req != null ? `req ${fmt(req)}` : "",
-		lim != null ? `lim ${fmt(lim)}` : "",
-	]
-		.filter(Boolean)
-		.join(" · ") || "unbounded";
-	head.append(el("span", "", `${label} `), el("strong", "", used != null ? `${fmt(used)} (${detail})` : detail));
-
-	const track = el("div", "meter-track");
-	const fill = el("div", "meter-fill");
-	let pct = 0;
-	if (used != null && lim != null && lim > 0) {
-		pct = Math.min(100, Math.round((used / lim) * 100));
-		if (pct >= 80) fill.classList.add("warn");
-	} else if (used != null && req != null && req > 0) {
-		pct = Math.min(100, Math.round((used / req) * 50));
-	}
-	fill.style.width = `${pct}%`;
-	track.append(fill);
-	wrap.append(head, track);
-	return wrap;
-}
-
-function makeSparkCard(title, samples, currentText, subText, ceiling) {
-	const card = el("div", "spark-card");
-	const head = el("div", "spark-head");
-	head.append(el("small", "", title), el("span", "", `${currentText} · ${subText}`));
-	card.append(head);
-
-	const svgNS = "http://www.w3.org/2000/svg";
-	const svg = document.createElementNS(svgNS, "svg");
-	svg.setAttribute("class", "spark-svg");
-	svg.setAttribute("viewBox", "0 0 200 36");
-	svg.setAttribute("preserveAspectRatio", "none");
-
-	const vals = samples && samples.length > 0 ? samples : [];
-	if (vals.length === 0) {
-		card.append(el("p", "drawer-empty", "Collecting samples…"));
-		return card;
-	}
-
-	const maxVal = Math.max(...vals, ceiling || 0, 1);
-	const pts = vals.map((v, i) => {
-		const x = vals.length === 1 ? 200 : (i / (vals.length - 1)) * 200;
-		const y = 33 - (v / maxVal) * 29;
-		return `${x.toFixed(1)},${y.toFixed(1)}`;
+	const logs = item?.node && state.drawerTab === "live" ? logReader.view(item, state.pods) : null;
+	const contents = drawerContents({
+		tab: state.drawerTab,
+		item,
+		edges: getEdgesForPod(item),
+		podById: state.podById,
+		missing: state.snapshot?.missing || [],
+		moment: state.snapshot?.updatedAt,
+		events: item && state.eventsCache.get(cacheKey(item)),
+		logs,
+		isReplaying: !!state.replay,
 	});
+	const shows = `${item?.id}|${state.drawerTab}`;
+	if (shows === state.drawerShows) {
+		patchChildren(drawerBody, contents);
+	} else {
+		drawerBody.replaceChildren(...contents);
+		drawerBody.scrollTop = 0;
+		state.drawerShows = shows;
+	}
+	const picker = $("log-container");
+	if (picker && picker.value !== logs.container.name) picker.value = logs.container.name;
 
-	const area = document.createElementNS(svgNS, "polygon");
-	area.setAttribute("points", `0,36 ${pts.join(" ")} 200,36`);
-	area.setAttribute("fill", "rgba(250,34,65,0.16)");
-
-	const poly = document.createElementNS(svgNS, "polyline");
-	poly.setAttribute("points", pts.join(" "));
-	poly.setAttribute("fill", "none");
-	poly.setAttribute("stroke", "#fa2241");
-	poly.setAttribute("stroke-width", "1.6");
-
-	svg.append(area, poly);
-	card.append(svg);
-	return card;
+	const text = drawerBody.querySelector(".log-pre");
+	if (!text || seenLogs.has(text)) return;
+	seenLogs.add(text);
+	text.scrollTop = text.scrollHeight;
 }
 
-function el(tag, className, text) {
-	const node = document.createElement(tag);
-	if (className) node.className = className;
-	if (text != null) node.textContent = text;
-	return node;
+async function getJSON(path, params) {
+	const res = await fetch(`${path}?${new URLSearchParams(params)}`);
+	const data = await res.json();
+	if (!res.ok) throw new Error(data.error || `${path} answered ${res.status}`);
+	return data;
+}
+
+function redrawLiveTab() {
+	if (state.drawerOpen && state.drawerTab === "live") renderDrawer();
+}
+
+async function loadEvents(item) {
+	if (!item) return;
+	const key = cacheKey(item);
+	const known = state.eventsCache.get(key);
+	if (known && Date.now() - known.askedAt < EVENTS_REFRESH_MS) return;
+	if (known) known.askedAt = Date.now();
+
+	const entry = { askedAt: Date.now(), list: [], error: "" };
+	try {
+		const data = await getJSON("/api/events", {
+			source: state.mode,
+			context: state.activeContext[state.mode],
+			namespace: item.node ? item.ns : "",
+			kind: item.node ? "Pod" : "Node",
+			name: item.name,
+		});
+		entry.list = data.events || [];
+	} catch (err) {
+		entry.error = err.message;
+	}
+	state.eventsCache.set(key, entry);
+	redrawLiveTab();
+}
+
+function readLog(pod, container, { isEarlier, fromStart = false }) {
+	return getJSON("/api/logs", {
+		source: state.mode,
+		context: state.activeContext[state.mode],
+		namespace: pod.ns,
+		pod: pod.name,
+		container: container.name,
+		run: isEarlier ? "earlier" : "newest",
+		part: fromStart ? "start" : "end",
+	});
+}
+
+// Shows the picked log or comparison, reads it first when needed, and moves it into view.
+async function openLogs({ reload = false, line = 0 } = {}) {
+	const pod = state.picked;
+	const view = logReader.view(pod, state.pods);
+	if (reload || !view.entry) await logReader.load(view);
+	else renderDrawer();
+	if (state.picked?.id !== pod.id || !$("log-section")) return;
+	drawerBody.scrollTop = $("log-section").offsetTop - drawerBody.offsetTop;
+	if (line) showLogLine(line);
+}
+
+// Selects one line of the log, so it stands out, and scrolls to it.
+function showLogLine(number) {
+	const text = drawerBody.querySelector(".log-pre")?.firstChild;
+	if (!text) return;
+	const start = text.data.split("\n", number - 1).reduce((sum, line) => sum + line.length + 1, 0);
+	const end = text.data.indexOf("\n", start);
+	const range = document.createRange();
+	range.setStart(text, start);
+	range.setEnd(text, end < 0 ? text.length : end);
+	getSelection().removeAllRanges();
+	getSelection().addRange(range);
+	const box = text.parentElement;
+	box.scrollTop += range.getBoundingClientRect().top - box.getBoundingClientRect().top - box.clientHeight / 2;
+}
+
+function explainRestart() {
+	const { container, run } = lastEndedRun(state.picked);
+	logReader.pick({ container: container.name, startedAt: run.startedAt, isComparing: true });
+	setDrawerOpen(true);
+	setDrawerTab("live");
+	openLogs();
 }
 
 function cycle(items, delta) {
 	if (!items.length) return;
 	const idx = items.indexOf(state.picked);
-	const next = idx < 0 ? 0 : (idx + delta + items.length) % items.length;
-	inspect(items[next]);
+	select(items[idx < 0 ? 0 : (idx + delta + items.length) % items.length]);
 }
 
-function closeStream() {
-	if (state.stream) {
-		state.stream.close();
-		state.stream = null;
+function seenStorageKey(contextId) {
+	return `culture:seen:${contextId}`;
+}
+
+function readSeenAt(contextId) {
+	try {
+		return Number(localStorage.getItem(seenStorageKey(contextId)) || 0);
+	} catch {
+		return 0;
 	}
 }
 
-function selectContext(mode, contextId) {
-	closeStream();
-	state.mode = mode;
-	state.activeContext[mode] = contextId;
-	state.connecting = mode === "live";
-	state.picked = null;
-	resetCamera(true);
-	renderTabs();
-	updateStateButton();
-
-	const url = `/api/stream?source=${encodeURIComponent(mode)}&context=${encodeURIComponent(contextId)}`;
-	const es = new EventSource(url);
-	state.stream = es;
-
-	let firstMessage = true;
-	es.addEventListener("snapshot", (ev) => {
-		if (state.stream !== es) return;
-		const snap = JSON.parse(ev.data);
-		applySnapshot(snap, !firstMessage);
-		firstMessage = false;
-	});
-
-	es.addEventListener("error", (ev) => {
-		if (state.stream !== es) return;
-		if (ev.data) {
-			try {
-				const parsed = JSON.parse(ev.data);
-				showBanner(`Cluster error: ${parsed.error}`);
-			} catch {
-				showBanner("Unable to reach cluster API.");
-			}
-			state.connecting = false;
-			updateStateButton();
-		}
-	});
+function writeSeenAt(contextId, ms = Date.now()) {
+	if (!contextId) return;
+	try {
+		localStorage.setItem(seenStorageKey(contextId), String(ms));
+	} catch {}
 }
 
-function showBanner(msg) {
-	banner.textContent = msg;
-	banner.hidden = false;
+async function loadTimeline(contextId) {
+	if (!state.records || state.mode !== "live" || !contextId) return;
+	state.timelineLoadedAt = Date.now();
+	try {
+		const raw = await getJSON("/api/timeline", { source: "live", context: contextId });
+		if (state.mode !== "live" || state.activeContext.live !== contextId) return;
+		state.timelineRaw = raw;
+		refreshTimelineView();
+	} catch {
+		if (state.mode === "live" && state.activeContext.live === contextId && !state.timelineRaw) {
+			renderTimeline();
+		}
+	}
+}
+
+function refreshTimelineView() {
+	const liveNowMs = state.liveSnapshot?.updatedAt ? Date.parse(state.liveSnapshot.updatedAt) : 0;
+	state.timeline = state.timelineRaw ? parseTimeline(state.timelineRaw, liveNowMs) : null;
+	renderTimeline();
+}
+
+function updateTimelinePlayButton() {
+	const playing = !!state.replay?.playing;
+	const btn = $("tl-play");
+	btn.innerHTML =
+		'<svg viewBox="0 0 16 16" fill="currentColor"><path d="' +
+		(playing ? "M3.5 2.5h3v11h-3zm6 0h3v11h-3Z" : "M4 2.5 13.5 8 4 13.5Z") +
+		'"/></svg>';
+	btn.title = playing ? "Pause playback" : "Play back recording";
+	btn.setAttribute("aria-label", btn.title);
+}
+
+function renderTimeline() {
+	const show = state.mode === "live" && state.records && state.timeline?.spans.length > 0;
+	timelineEl.hidden = !show;
+	if (!show) return;
+
+	const now = Date.now();
+	const isReplaying = !!state.replay;
+	timelineEl.classList.toggle("replaying", isReplaying);
+
+	const win = timelineWindow(state.timeline, {
+		rangeMs: state.timelineRangeMs,
+		focusMs: isReplaying ? state.replay.atMs : null,
+	});
+	state.timelineWindow = win;
+	if (!win) {
+		timelineEl.hidden = true;
+		return;
+	}
+
+	const clusters = clusterMarks(win.marks, 0.008);
+	state.timelineClusters = clusters;
+	const headMs = isReplaying ? state.replay.atMs : win.totalEnd;
+	const headFrac = fractionAtTime(win, headMs);
+
+	patchChildren(
+		$("tl-spans"),
+		win.spans.map((s) => {
+			const bar = el("div", "tl-span");
+			bar.style.left = `${s.left * 100}%`;
+			bar.style.width = `${s.width * 100}%`;
+			return bar;
+		}),
+	);
+
+	patchChildren(
+		$("tl-marks"),
+		clusters.map((c, i) => {
+			const active = isReplaying && Math.abs(c.atMs - state.replay.atMs) <= 2000;
+			const tick = button(`tl-mark ${c.kind}${active ? " active" : ""}`);
+			tick.style.left = `${c.x * 100}%`;
+			tick.dataset.index = String(i);
+			tick.setAttribute("aria-label", `${formatMoment(c.atMs, now)} · ${c.label}`);
+			return tick;
+		}),
+	);
+
+	$("tl-head").style.left = `${headFrac * 100}%`;
+	tlTrack.setAttribute("aria-valuenow", String(Math.round(headFrac * 100)));
+	tlTrack.setAttribute("aria-valuetext", isReplaying ? formatMoment(headMs, now) : "Live");
+
+	setText($("tl-start"), formatShortClock(win.start, now));
+	setText($("tl-end"), win.end >= win.totalEnd - 1500 ? "Now" : formatShortClock(win.end, now));
+
+	const windows = availableWindows(win.totalMs);
+	const effectiveRange = state.timelineRangeMs ?? (win.totalMs <= 12 * 3_600_000 ? 0 : null);
+	patchChildren(
+		$("tl-ranges"),
+		windows.map((w) => {
+			const btn = button("", w.label);
+			btn.dataset.range = String(w.ms);
+			btn.setAttribute("aria-pressed", String(effectiveRange === w.ms));
+			return btn;
+		}),
+	);
+
+	updateTimelinePlayButton();
+	$("tl-prev").disabled = !stepMark(state.timeline.marks, headMs, -1);
+	$("tl-next").disabled = !isReplaying && !stepMark(state.timeline.marks, headMs, 1);
+
+	const speedBtn = $("tl-speed");
+	speedBtn.hidden = !isReplaying;
+	if (isReplaying) setText(speedBtn, `${state.replay.speed}×`);
+	$("tl-live").hidden = !isReplaying;
+
+	const summaryBtn = $("tl-summary");
+	const noteEl = $("tl-note");
+	if (isReplaying) {
+		summaryBtn.hidden = true;
+		noteEl.hidden = false;
+		const when = formatMoment(state.replay.atMs, now);
+		let text = `Replaying ${when}`;
+		if (state.replay.error) text = `${when} · ${state.replay.error}`;
+		else if (state.replay.mark) text = `${when} · ${state.replay.mark.label}`;
+		else if (isInGap(state.timeline.spans, state.replay.atMs)) text = `${when} · Nothing recorded here, showing last state before gap`;
+		else if (state.replay.loading) text = `${when} · Loading…`;
+		setText(noteEl, text);
+	} else {
+		const summary = summarizePeriod(state.timeline, { sinceMs: state.awaySinceMs, nowMs: now });
+		state.summaryMark = summary?.mark || null;
+		if (summary?.mark) {
+			summaryBtn.hidden = false;
+			noteEl.hidden = true;
+			setText(summaryBtn, summary.text);
+			summaryBtn.className = summary.notable ? "tl-summary notable" : "tl-summary";
+			summaryBtn.title = `Jump to ${summary.mark.text}`;
+		} else {
+			summaryBtn.hidden = true;
+			noteEl.hidden = false;
+			setText(noteEl, summary ? summary.text : "");
+		}
+	}
+}
+
+function stopReplayTimer() {
+	if (state.replay?.timer) {
+		clearInterval(state.replay.timer);
+		state.replay.timer = 0;
+	}
+}
+
+function seekTo(atMs, { mark = null, focusId = "" } = {}) {
+	if (!state.timeline?.spans.length) return;
+	const clamped = clamp(Math.round(atMs), state.timeline.earliest, state.timeline.latest);
+	if (!state.replay) {
+		state.replay = {
+			atMs: clamped,
+			playing: false,
+			speed: 60,
+			mark,
+			focusId,
+			loading: false,
+			error: "",
+			inFlight: false,
+			pendingAt: null,
+			timer: 0,
+		};
+	} else {
+		state.replay.atMs = clamped;
+		state.replay.mark = mark;
+		if (focusId) state.replay.focusId = focusId;
+	}
+	showLink();
+	renderTimeline();
+	fetchReplay(clamped);
+}
+
+async function fetchReplay(atMs) {
+	const r = state.replay;
+	if (!r) return;
+	if (r.inFlight) {
+		r.pendingAt = atMs;
+		return;
+	}
+	r.inFlight = true;
+	r.pendingAt = null;
+	r.loading = true;
+	r.error = "";
+	const contextId = state.activeContext.live;
+	try {
+		const snap = await getJSON("/api/replay", { source: "live", context: contextId, at: new Date(atMs).toISOString() });
+		if (state.replay !== r || state.mode !== "live" || state.activeContext.live !== contextId) return;
+		r.inFlight = false;
+		r.loading = false;
+		const selectId = r.focusId;
+		r.focusId = "";
+		applySnapshot(snap, { selectId });
+		showLink();
+		renderTimeline();
+	} catch (err) {
+		if (state.replay !== r) return;
+		r.inFlight = false;
+		r.loading = false;
+		r.error = err.message;
+		showLink();
+		renderTimeline();
+	}
+	if (state.replay === r && r.pendingAt != null) {
+		const next = r.pendingAt;
+		r.pendingAt = null;
+		fetchReplay(next);
+	}
+}
+
+function exitReplay() {
+	if (!state.replay) return;
+	stopReplayTimer();
+	state.replay = null;
+	if (state.liveSnapshot) applySnapshot(state.liveSnapshot);
+	showLink();
+	renderTimeline();
+	announce("Back to live.");
+}
+
+function jumpToMark(mark) {
+	if (!mark) return;
+	const label = mark.label || mark.text;
+	seekTo(mark.atMs, { mark: { ...mark, label }, focusId: mark.id || "" });
+}
+
+function stepTimelineMark(direction) {
+	if (!state.timeline?.spans.length) return;
+	const current = state.replay ? state.replay.atMs : state.timeline.latest;
+	const found = stepMark(state.timeline.marks, current, direction);
+	if (found) {
+		if (state.replay?.playing) {
+			stopReplayTimer();
+			state.replay.playing = false;
+		}
+		jumpToMark(found);
+	} else if (direction > 0 && state.replay) {
+		exitReplay();
+	}
+}
+
+function toggleReplayPlay() {
+	if (!state.timeline?.spans.length) return;
+	if (state.replay?.playing) {
+		stopReplayTimer();
+		state.replay.playing = false;
+		renderTimeline();
+		return;
+	}
+	if (!state.replay) {
+		const win = state.timelineWindow || timelineWindow(state.timeline);
+		const first = win?.marks[0];
+		const startAt = first ? Math.max(win.start, first.atMs - 120_000) : win.start;
+		seekTo(startAt);
+	}
+	state.replay.playing = true;
+	stopReplayTimer();
+	state.replay.timer = setInterval(() => {
+		const r = state.replay;
+		if (!r || !r.playing || !state.timeline) {
+			stopReplayTimer();
+			return;
+		}
+		if (r.inFlight) return;
+		const prev = r.atMs;
+		const next = nextPlaybackTime(state.timeline.spans, prev, PLAYBACK_TICK_MS * r.speed);
+		if (next == null) {
+			exitReplay();
+			return;
+		}
+		const crossed = state.timeline.marks.find((m) => m.atMs > prev && m.atMs <= next);
+		seekTo(next, { mark: crossed ? { ...crossed, label: crossed.text } : null, focusId: crossed?.id || "" });
+	}, PLAYBACK_TICK_MS);
+	renderTimeline();
+}
+
+function cycleReplaySpeed() {
+	if (!state.replay) return;
+	const idx = SPEEDS.indexOf(state.replay.speed);
+	state.replay.speed = SPEEDS[(idx + 1) % SPEEDS.length];
+	renderTimeline();
+}
+
+function showTimelineTip(clientX, cluster = null) {
+	const win = state.timelineWindow;
+	if (!win) return;
+	const rect = tlTrack.getBoundingClientRect();
+	if (!rect.width) return;
+	const frac = clamp((clientX - rect.left) / rect.width, 0, 1);
+	const near = cluster || state.timelineClusters.find((c) => Math.abs(c.x - frac) <= 0.012);
+	const ms = near ? near.atMs : timeAtFraction(win, frac);
+	const now = Date.now();
+	setText(tlTip, near ? `${formatMoment(ms, now)} · ${near.label}` : formatMoment(ms, now));
+	tlTip.hidden = false;
+	const x = near ? near.x * rect.width : frac * rect.width;
+	const half = tlTip.offsetWidth / 2;
+	tlTip.style.left = `${clamp(x, half + 2, rect.width - half - 2)}px`;
+}
+
+function selectContext(mode, contextId) {
+	stopReplayTimer();
+	Object.assign(state, {
+		mode,
+		snapshot: null,
+		liveSnapshot: null,
+		timelineRaw: null,
+		timeline: null,
+		timelineWindow: null,
+		timelineClusters: [],
+		timelineRangeMs: null,
+		timelineMarkCount: -1,
+		timelineLoadedAt: 0,
+		awaySinceMs: mode === "live" ? readSeenAt(contextId) : 0,
+		summaryMark: null,
+		replay: null,
+		picked: null,
+		hover: null,
+		problems: [],
+	});
+	state.activeContext[mode] = contextId;
+	resetCamera(true);
+	renderTabs();
+	renderTimeline();
+	link.open(`/api/stream?${new URLSearchParams({ source: mode, context: contextId })}`);
+	if (mode === "live" && state.records) loadTimeline(contextId);
+	showLink();
 }
 
 function clearHover() {
 	state.hover = null;
-	tooltip.hidden = true;
-	canvas.style.cursor = "default";
-	if (!state.playing) {
-		redrawFrame();
+	showTooltip();
+	if (!state.playing) redrawFrame();
+}
+
+function showTooltip() {
+	const item = state.hover;
+	tooltip.hidden = !item;
+	canvas.style.cursor = item ? "pointer" : "default";
+	if (!item) return;
+
+	let detail = `${item.podsReady} of ${item.podsTotal} pods ready`;
+	if (item.node) {
+		const links = getEdgesForPod(item).length;
+		detail = `${item.ns} / ${item.status}${links ? ` · ${links} ${links === 1 ? "link" : "links"}` : ""}`;
+	} else if (item.trouble) {
+		detail += ` · ${item.trouble}`;
 	}
+	patchChildren(tooltip, [document.createTextNode(item.name), el("small", "", detail)]);
+
+	const { x, y } = state.pointerAt;
+	tooltip.style.left = `${clamp(x + 15, 4, renderer.width - tooltip.offsetWidth - 5)}px`;
+	tooltip.style.top = `${y > tooltip.offsetHeight + 20 ? y - tooltip.offsetHeight - 13 : y + 15}px`;
 }
 
 canvas.addEventListener(
@@ -1020,95 +1004,77 @@ canvas.addEventListener(
 	(e) => {
 		e.preventDefault();
 		const rect = canvas.getBoundingClientRect();
-		const sx = e.clientX - rect.left;
-		const sy = e.clientY - rect.top;
 		// Normalize delta across trackpads (pixels) and stepped mouse wheels (lines).
 		const unit = e.deltaMode === 1 ? 28 : e.deltaMode === 2 ? 320 : 1;
-		const dy = clamp(e.deltaY * unit, -220, 220);
-		const factor = Math.exp(-dy * 0.0022);
+		const dy = e.deltaY * unit;
+		// Browsers report a trackpad pinch as a wheel turn with Ctrl held, in much smaller steps.
+		const factor = e.ctrlKey ? Math.exp(-clamp(dy, -50, 50) * 0.01) : Math.exp(-clamp(dy, -220, 220) * 0.0022);
 		clearHover();
-		zoomAt(sx, sy, factor);
+		zoomAt(e.clientX - rect.left, e.clientY - rect.top, factor);
 	},
 	{ passive: false },
 );
 
+// Where the fingers hold the picture, and how far apart they are.
+function gripOf(pointers) {
+	const [a, b = a] = [...pointers.values()];
+	return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, spread: Math.hypot(a.x - b.x, a.y - b.y) };
+}
+
 canvas.addEventListener("pointerdown", (e) => {
 	if (e.button !== 0 && e.button !== 1) return;
-	state.drag.active = true;
-	state.drag.moved = false;
-	state.drag.startX = e.clientX;
-	state.drag.startY = e.clientY;
-	state.drag.origTx = state.cam.targetTx;
-	state.drag.origTy = state.cam.targetTy;
+	state.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 	canvas.setPointerCapture(e.pointerId);
+	const isPinch = state.pointers.size > 1;
+	Object.assign(state.drag, { moved: isPinch, startX: e.clientX, startY: e.clientY });
+	if (isPinch) clearHover();
 });
 
 canvas.addEventListener("pointermove", (e) => {
-	if (state.drag.active) {
-		const dx = e.clientX - state.drag.startX;
-		const dy = e.clientY - state.drag.startY;
-		if (!state.drag.moved && Math.hypot(dx, dy) > 5) {
-			state.drag.moved = true;
-			clearHover();
-			canvas.classList.add("panning");
-		}
-		if (state.drag.moved) {
-			state.cam.targetTx = state.drag.origTx + dx;
-			state.cam.targetTy = state.drag.origTy + dy;
-			clampCameraTarget();
-			state.cam.tx = state.cam.targetTx;
-			state.cam.ty = state.cam.targetTy;
-			updateZoomPill();
-			redrawFrame();
-		}
+	const rect = canvas.getBoundingClientRect();
+	state.pointerAt = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+	if (state.pointers.has(e.pointerId)) {
+		moveGrip(e, rect);
 		return;
 	}
 	if (e.pointerType === "touch") return;
-	const hit = renderer.hitTest(state.nodes, e.clientX, e.clientY);
-	state.hover = hit;
-	if (!hit) {
-		clearHover();
-		return;
-	}
-
-	const rect = canvas.getBoundingClientRect();
-	canvas.style.cursor = "pointer";
-	tooltip.hidden = false;
-	tooltip.textContent = hit.name;
-
-	const desc = document.createElement("small");
-	if (hit.node) {
-		const linkCount = getEdgesForPod(hit).length;
-		const linkSuffix = linkCount ? ` · ${linkCount} ${linkCount === 1 ? "link" : "links"}` : "";
-		desc.textContent = `${hit.ns} / ${hit.status}${linkSuffix}`;
-	} else {
-		desc.textContent = `${hit.podsReady} of ${hit.podsTotal} pods ready`;
-	}
-	tooltip.appendChild(desc);
-
-	const x = e.clientX - rect.left;
-	const y = e.clientY - rect.top;
-	tooltip.style.left = `${clamp(x + 15, 4, renderer.width - tooltip.offsetWidth - 5)}px`;
-	tooltip.style.top = `${y > tooltip.offsetHeight + 20 ? y - tooltip.offsetHeight - 13 : y + 15}px`;
-
-	if (!state.playing) {
-		redrawFrame();
-	}
+	state.hover = renderer.hitTest(state.nodes, e.clientX, e.clientY);
+	showTooltip();
+	if (!state.playing) redrawFrame();
 });
 
-function endDrag(e) {
-	if (!state.drag.active) return;
-	state.drag.active = false;
-	canvas.classList.remove("panning");
-	if (e && canvas.hasPointerCapture(e.pointerId)) {
-		canvas.releasePointerCapture(e.pointerId);
+function moveGrip(e, rect) {
+	const { drag, cam, pointers } = state;
+	if (!drag.moved && Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) <= 5) return;
+	if (!drag.moved) {
+		drag.moved = true;
+		clearHover();
 	}
+	canvas.classList.add("panning");
+
+	const before = gripOf(pointers);
+	pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+	const after = gripOf(pointers);
+	cam.targetTx += after.x - before.x;
+	cam.targetTy += after.y - before.y;
+	if (before.spread > 0 && after.spread > 0) {
+		zoomAt(after.x - rect.left, after.y - rect.top, after.spread / before.spread);
+	}
+	clampCameraTarget();
+	Object.assign(cam, { zoom: cam.targetZoom, tx: cam.targetTx, ty: cam.targetTy });
+	updateZoomPill();
+	redrawFrame();
 }
 
-canvas.addEventListener("pointerup", endDrag);
-canvas.addEventListener("pointercancel", endDrag);
+function releasePointer(e) {
+	state.pointers.delete(e.pointerId);
+	if (state.pointers.size === 0) canvas.classList.remove("panning");
+}
+
+canvas.addEventListener("pointerup", releasePointer);
+canvas.addEventListener("pointercancel", releasePointer);
 canvas.addEventListener("pointerleave", () => {
-	if (!state.drag.active) clearHover();
+	if (state.pointers.size === 0) clearHover();
 });
 canvas.addEventListener("click", (e) => {
 	if (state.drag.moved) {
@@ -1117,14 +1083,45 @@ canvas.addEventListener("click", (e) => {
 	}
 	const hit = renderer.hitTest(state.nodes, e.clientX, e.clientY);
 	clearHover();
-	if (hit) inspect(hit);
+	if (hit) select(hit);
 });
 canvas.addEventListener("dblclick", (e) => {
 	const hit = renderer.hitTest(state.nodes, e.clientX, e.clientY);
 	if (hit) {
-		inspect(hit);
+		select(hit);
 		setDrawerOpen(true);
 	}
+});
+
+drawerBody.addEventListener("click", (e) => {
+	const target = e.target.closest("[data-select], [data-run], [data-line], #log-new, #log-load");
+	if (!target) return;
+	if (!target.dataset.select) {
+		pressLogControl(target);
+		return;
+	}
+	const pod = state.podById.get(target.dataset.select);
+	if (!pod) return;
+	select(pod);
+	if (target.dataset.focus) focusCameraOn(pod);
+});
+
+function pressLogControl(target) {
+	const { run, line } = target.dataset;
+	if (run !== undefined) logReader.pick({ startedAt: run, isComparing: false });
+	if (line !== undefined) logReader.pick({ isComparing: false });
+	if (target.id === "log-new") logReader.pick({ isComparing: target.getAttribute("aria-pressed") !== "true" });
+	openLogs({ reload: target.id === "log-load", line: Number(line || 0) });
+}
+
+drawerBody.addEventListener("change", (e) => {
+	if (e.target.id !== "log-container") return;
+	logReader.pick({ container: e.target.value, startedAt: "", isComparing: false });
+	openLogs();
+});
+
+$("metrics").addEventListener("click", (e) => {
+	if (e.target.closest("#why-restarted")) explainRestart();
 });
 
 $("zoom-pill").addEventListener("click", () => resetCamera(false));
@@ -1140,7 +1137,7 @@ $("next").addEventListener("click", () => {
 });
 
 $("alerts").addEventListener("click", () => cycle(state.problems, 1));
-$("details-btn").addEventListener("click", () => setDrawerOpen(!state.drawerOpen));
+$("details-btn").addEventListener("click", toggleDrawer);
 $("drawer-close").addEventListener("click", () => setDrawerOpen(false));
 for (const btn of drawer.querySelectorAll(".drawer-tabs button")) {
 	btn.addEventListener("click", () => setDrawerTab(btn.dataset.tab));
@@ -1155,11 +1152,116 @@ $("play").addEventListener("click", () => {
 });
 
 $("state").addEventListener("click", () => {
+	if (state.replay) {
+		exitReplay();
+		return;
+	}
 	if (state.mode === "live") {
 		selectContext("simulation", state.activeContext.simulation || "eks");
 	} else if (state.liveContexts.length > 0) {
 		const fallback = state.liveContexts.find((c) => c.current)?.id || state.liveContexts[0].id;
 		selectContext("live", state.activeContext.live || fallback);
+	}
+});
+
+$("tl-live").addEventListener("click", exitReplay);
+$("tl-play").addEventListener("click", toggleReplayPlay);
+$("tl-prev").addEventListener("click", () => stepTimelineMark(-1));
+$("tl-next").addEventListener("click", () => stepTimelineMark(1));
+$("tl-speed").addEventListener("click", cycleReplaySpeed);
+$("tl-summary").addEventListener("click", () => jumpToMark(state.summaryMark));
+
+$("tl-ranges").addEventListener("click", (e) => {
+	const btn = e.target.closest("button[data-range]");
+	if (!btn) return;
+	state.timelineRangeMs = Number(btn.dataset.range);
+	renderTimeline();
+});
+
+$("tl-marks").addEventListener("click", (e) => {
+	const btn = e.target.closest(".tl-mark");
+	if (!btn) return;
+	e.stopPropagation();
+	const cluster = state.timelineClusters[Number(btn.dataset.index)];
+	if (cluster) {
+		if (state.replay?.playing) {
+			stopReplayTimer();
+			state.replay.playing = false;
+		}
+		jumpToMark(cluster);
+	}
+});
+
+function scrubAt(clientX) {
+	const win = state.timelineWindow;
+	if (!win) return 1;
+	const rect = tlTrack.getBoundingClientRect();
+	const frac = clamp((clientX - rect.left) / rect.width, 0, 1);
+	if (state.replay?.playing) {
+		stopReplayTimer();
+		state.replay.playing = false;
+	}
+	seekTo(timeAtFraction(win, frac));
+	showTimelineTip(clientX);
+	return frac;
+}
+
+tlTrack.addEventListener("pointerdown", (e) => {
+	if (e.button !== 0 || e.target.closest(".tl-mark")) return;
+	state.tlDragging = true;
+	tlTrack.setPointerCapture(e.pointerId);
+	scrubAt(e.clientX);
+});
+
+tlTrack.addEventListener("pointermove", (e) => {
+	if (state.tlDragging) {
+		scrubAt(e.clientX);
+		return;
+	}
+	const markBtn = e.target.closest(".tl-mark");
+	const cluster = markBtn ? state.timelineClusters[Number(markBtn.dataset.index)] : null;
+	showTimelineTip(e.clientX, cluster);
+});
+
+function endScrub(e) {
+	if (!state.tlDragging) return;
+	state.tlDragging = false;
+	tlTip.hidden = true;
+	const win = state.timelineWindow;
+	if (win && win.end >= win.totalEnd - 1500) {
+		const rect = tlTrack.getBoundingClientRect();
+		const frac = (e.clientX - rect.left) / rect.width;
+		if (frac >= 0.992) exitReplay();
+	}
+}
+
+tlTrack.addEventListener("pointerup", endScrub);
+tlTrack.addEventListener("pointercancel", endScrub);
+tlTrack.addEventListener("pointerleave", () => {
+	if (!state.tlDragging) tlTip.hidden = true;
+});
+
+tlTrack.addEventListener("keydown", (e) => {
+	const win = state.timelineWindow;
+	if (!win) return;
+	const step = Math.max(15_000, Math.round((win.end - win.start) / 60));
+	const current = state.replay ? state.replay.atMs : win.totalEnd;
+	if (e.key === "ArrowLeft") {
+		e.preventDefault();
+		seekTo(current - step);
+	} else if (e.key === "ArrowRight") {
+		e.preventDefault();
+		if (current + step >= win.totalEnd) exitReplay();
+		else seekTo(current + step);
+	} else if (e.key === "Home") {
+		e.preventDefault();
+		seekTo(win.start);
+	} else if (e.key === "End") {
+		e.preventDefault();
+		exitReplay();
+	} else if (e.key === " ") {
+		e.preventDefault();
+		toggleReplayPlay();
 	}
 });
 
@@ -1176,31 +1278,39 @@ $("expand").addEventListener("click", async () => {
 	}
 });
 
+const SHORTCUTS = {
+	Escape() {
+		if (state.drawerOpen) {
+			setDrawerOpen(false);
+		} else if ($("app").classList.contains("enlarged")) {
+			$("app").classList.remove("enlarged");
+		} else if (state.replay) {
+			exitReplay();
+		}
+	},
+	ArrowRight: () => $("next").click(),
+	ArrowLeft: () => $("prev").click(),
+	"[": () => stepTimelineMark(-1),
+	"]": () => stepTimelineMark(1),
+	i: toggleDrawer,
+	Enter: toggleDrawer,
+	" ": () => $("play").click(),
+	0: () => resetCamera(),
+	"+": () => zoomCenter(1.28),
+	"=": () => zoomCenter(1.28),
+	"-": () => zoomCenter(1 / 1.28),
+	n: () => $("alerts").click(),
+	f: () => $("expand").click(),
+};
+
 document.addEventListener("keydown", (e) => {
-	if (e.target.tagName === "SELECT" || e.target.tagName === "INPUT") return;
-	if (e.key === "Escape") {
-		if (state.drawerOpen) setDrawerOpen(false);
-		$("app").classList.remove("enlarged");
-	}
-	if (e.key === "ArrowRight") $("next").click();
-	if (e.key === "ArrowLeft") $("prev").click();
-	if ((e.key === "i" || e.key === "Enter") && !e.metaKey && !e.ctrlKey && !e.altKey && e.target.tagName !== "BUTTON") {
-		e.preventDefault();
-		setDrawerOpen(!state.drawerOpen);
-	}
-	if (e.key === "0" && !e.metaKey && !e.ctrlKey && !e.altKey) resetCamera(false);
-	if ((e.key === "+" || e.key === "=") && !e.metaKey && !e.ctrlKey && !e.altKey) {
-		zoomAt(renderer.width * 0.5, renderer.height * 0.5, 1.28);
-	}
-	if (e.key === "-" && !e.metaKey && !e.ctrlKey && !e.altKey) {
-		zoomAt(renderer.width * 0.5, renderer.height * 0.5, 1 / 1.28);
-	}
-	if (e.key === "n" && !e.metaKey && !e.ctrlKey && !e.altKey) $("alerts").click();
-	if (e.key === "f" && !e.metaKey && !e.ctrlKey && !e.altKey) $("expand").click();
-	if (e.code === "Space" && e.target.tagName !== "BUTTON") {
-		e.preventDefault();
-		$("play").click();
-	}
+	if (e.metaKey || e.ctrlKey || e.altKey || e.target.matches("select, input")) return;
+	if (e.target === tlTrack && (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === " ")) return;
+	const pressesControl = (e.key === "Enter" || e.key === " ") && e.target.closest("a, button");
+	const action = SHORTCUTS[e.key];
+	if (!action || pressesControl) return;
+	e.preventDefault();
+	action();
 });
 
 function tick(ts) {
@@ -1209,7 +1319,7 @@ function tick(ts) {
 		redrawFrame();
 	}
 	if (ts - state.lastFrame > 31) {
-		if (state.playing && !document.hidden && state.nodes.length > 0) {
+		if (state.playing && !state.stale && !document.hidden && state.nodes.length > 0) {
 			state.clock += Math.min(0.08, (ts - state.lastFrame) / 1000);
 			redrawFrame();
 		}
@@ -1219,20 +1329,40 @@ function tick(ts) {
 }
 
 new ResizeObserver(() => {
-	if (state.nodes.length > 0 && renderer.rebuildBackdrop(state.nodes, state.mode === "live")) {
-		clampCameraTarget();
-		redrawFrame();
-	}
+	placeNodes();
+	clampCameraTarget();
+	redrawFrame();
 }).observe(canvas);
+
+new ResizeObserver(() => {
+	if (state.mode === "live") renderTabs();
+}).observe($("tabs").parentElement);
+
+document.addEventListener("visibilitychange", () => {
+	if (state.mode !== "live") return;
+	const id = state.activeContext.live;
+	if (document.hidden) {
+		writeSeenAt(id);
+	} else {
+		const saved = readSeenAt(id);
+		if (saved && Date.now() - saved >= AWAY_MIN_MS) {
+			state.awaySinceMs = saved;
+			if (state.records) loadTimeline(id);
+		}
+	}
+});
 
 async function bootstrap() {
 	updatePlayButton();
+	updateTimelinePlayButton();
 	try {
 		const res = await fetch("/api/contexts");
 		const data = await res.json();
 		state.liveContexts = data.live || [];
 		state.simContexts = data.simulation || [];
 		state.liveError = data.liveError || "";
+		state.records = Boolean(data.records);
+		link.refreshMs = data.refreshSec * 1000;
 
 		const defaultLive = state.liveContexts.find((c) => c.current)?.id || state.liveContexts[0]?.id || "";
 		const defaultSim = state.simContexts[0]?.id || "eks";
@@ -1245,6 +1375,10 @@ async function bootstrap() {
 		await document.fonts.ready;
 		selectContext(initialMode, initialCtx);
 		requestAnimationFrame(tick);
+		setInterval(showLink, 1000);
+		setInterval(() => {
+			if (!document.hidden && state.mode === "live") writeSeenAt(state.activeContext.live);
+		}, 30_000);
 	} catch (err) {
 		showBanner(`Failed to initialize Culture: ${err.message}`);
 	}
