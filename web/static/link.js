@@ -65,9 +65,10 @@ export class Link {
 		source.addEventListener("snapshot", (ev) => {
 			const snap = JSON.parse(ev.data);
 			const dataAt = Date.parse(snap.updatedAt);
-			const unchanged = this.seen.dataAt === dataAt && this.seen.receivedAt > 0;
+			// While a cluster does not answer, every problem comes with the last snapshot again.
+			if (this.seen.receivedAt && this.seen.dataAt === dataAt) return;
 			this.seen = { receivedAt: Date.now(), dataAt, droppedAt: 0, problem: "" };
-			if (!unchanged) this.onSnapshot(snap);
+			this.onSnapshot(snap);
 			this.onChange();
 		});
 		source.addEventListener("problem", (ev) => {

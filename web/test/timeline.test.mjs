@@ -47,6 +47,22 @@ test("parseTimeline sorts spans and extends the live edge across a quiet minute"
 	assert.equal(afterGap.spans[0].toMs, min(30));
 });
 
+test("a mark knows when the recording first shows it, to the full millisecond after", () => {
+	const rollout = { ...mark(0, "rollout", "web", "web got a new version"), at: "2026-12-24T00:12:58Z", seenAt: "2026-12-24T00:12:59.183456789Z" };
+	const restart = { ...mark(0, "restart", "billing", "billing restarted"), at: "2026-12-24T00:05:00.564005643Z" };
+	const tl = parseTimeline({ spans: [{ from: iso(min(0)), to: rollout.seenAt }], marks: [rollout, restart] });
+	const seen = [Date.parse("2026-12-24T00:05:00.565Z"), Date.parse("2026-12-24T00:12:59.184Z")];
+	assert.deepEqual(
+		tl.marks.map((m) => m.seenMs),
+		seen,
+	);
+	assert.deepEqual(
+		clusterMarks(timelineWindow(tl).marks).map((c) => c.seenMs),
+		seen,
+	);
+	assert.equal(tl.latest, seen[1]);
+});
+
 test("availableWindows hides range pills for short recordings and offers useful steps for long ones", () => {
 	assert.deepEqual(availableWindows(30 * 60_000), []);
 	assert.deepEqual(
@@ -133,4 +149,15 @@ test("summarizePeriod builds a one-line overnight summary and picks the most urg
 
 	const shortFresh = summarizePeriod(parseTimeline({ spans: [span(0, 5)], marks: [] }), { nowMs: min(5) });
 	assert.equal(shortFresh.text, "Recording · quiet so far");
+});
+
+test("summarizePeriod always tells how often the recording stopped", () => {
+	const spans = [span(0, 60), span(120, 180), span(300, 480)];
+	const summary = (marks, sinceMin) =>
+		summarizePeriod(parseTimeline({ spans, marks }), { sinceMs: min(sinceMin), nowMs: min(480), formatTime: () => "12:30 AM" }).text;
+	const failure = mark(130, "failure", "shop", "shop is failing");
+	assert.equal(summary([failure], 30), "Since 12:30 AM · 1 failure (shop), 2 recording gaps");
+	assert.equal(summary([], 30), "Since 12:30 AM · 2 recording gaps");
+	assert.equal(summary([mark(310, "other", "shop", "shop appeared")], 200), "Since 12:30 AM · 1 change, 1 recording gap");
+	assert.equal(summary([], 310), "Since 12:30 AM · quiet");
 });

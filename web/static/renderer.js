@@ -1,4 +1,5 @@
-import { LABEL_TOP, labelFont } from "./layout.js";
+import { LABEL_TOP, PLATELET_NAME, labelFont, microFont } from "./layout.js";
+import { restingAlpha } from "./motion.js";
 
 const { sin, cos, hypot, abs, min, max, sqrt, PI } = Math;
 const TAU = 2 * PI;
@@ -11,6 +12,7 @@ const VEIN_STYLES = {
 	storage: { color: "#d44058", glow: "rgba(212,64,88,0.26)", width: 1.55, pulse: false },
 	service: { color: "#e87886", glow: "rgba(232,120,134,0.24)", width: 1.5, pulse: true },
 	sibling: { color: "#b56975", glow: "rgba(181,105,117,0.18)", width: 1.25, pulse: false },
+	run: { color: "#dcc0c2", glow: "rgba(220,192,194,0.20)", width: 1.4, pulse: true },
 };
 
 function makeRng(initialSeed) {
@@ -268,9 +270,13 @@ function trimLabel(text, maxChars = 16) {
 	return text.slice(0, maxChars - 1) + "…";
 }
 
+const reticleRadius = (item) => max(9, item.sr * 1.52);
+
+const needsHelp = (item) => item.mode === 2 || item.mode === 4 || !!item.failing;
+
 function formatPodSub(p) {
 	if (p.mode === 2) return p.lastExit || p.status;
-	if (p.mode === 1) return p.status;
+	if (p.mode === 1 || p.mode === 4) return p.status;
 	if (p.memBytes != null) {
 		const mib = p.memBytes / 1048576;
 		return mib >= 1024 ? `${(mib / 1024).toFixed(1)} GiB` : `${Math.round(mib)} MiB`;
@@ -384,14 +390,20 @@ export class MicroscopeRenderer {
 	paintPod(c, p, x, y, r, t, alpha = 1) {
 		const theta = p.rot + 0.31 * sin(p.phase + t * 0.36);
 		const a = t + p.phase;
+		c.save();
 		if (p.mode === 3) {
-			alpha *= 0.3;
+			c.globalAlpha = min(1, alpha / restingAlpha(p));
 			strokeArc(c, x, y, r * 1.04, "rgba(255,120,124,0.55)", clamp(r * 0.05, 0.9, 1.8), 0, TAU);
 		}
-		const tilt = p.mode ? 0.93 : 0.56 + 0.41 * p.tilt + 0.06 * sin(t * 0.51 + p.phase);
-
-		c.save();
 		c.globalAlpha = alpha;
+		if (p.mode === 4) {
+			this.paintOutline(c, p, x, y, r, t);
+			c.restore();
+			return;
+		}
+		// A cell that divides turns its face to the reader, so both halves show.
+		const isFlat = p.mode || p.mother || p.daughter;
+		const tilt = isFlat ? 0.93 : 0.56 + 0.41 * p.tilt + 0.06 * sin(t * 0.51 + p.phase);
 
 		if (p.hasLoadBalancer && p.mode === 0) {
 			strokeArc(c, x, y, r * 1.17, "rgba(255,148,136,0.52)", clamp(r * 0.065, 1, 2.4), 0, TAU);
@@ -420,27 +432,140 @@ export class MicroscopeRenderer {
 		}
 		c.restore();
 
-		if (p.mode === 2) {
-			const lw = clamp(r * 0.09, 1.35, 4.2);
-			bloom(c, x, y, r * 1.87, "255,106,6", 0.22 + 0.17 * sin(3 * a));
-			c.save();
-			c.translate(x, y);
-			c.rotate(PI / 4);
-			c.strokeStyle = "#ffac55";
-			c.lineWidth = lw;
-			const b = r * 0.91;
-			c.strokeRect(-b, -b, 2 * b, 2 * b);
-			c.restore();
-			disk(c, x, y, max(5, r * 0.55), "#47100a");
-			line(c, x, y - r * 0.35, x, y + r * 0.045, "#fff1ce", lw * 1.35);
-			disk(c, x, y + r * 0.26, lw * 0.78, "#fff1ce");
-		}
+		if (p.mode === 2) this.paintAlarm(c, x, y, r, a);
 		if (p.mode === 1) {
 			const dash = clamp(r * 0.14, 3, 6);
 			c.setLineDash([dash, dash]);
 			strokeArc(c, x, y, r * 1.13, "#fff4df", clamp(r * 0.075, 1.5, 2.8), a, a + TAU);
 			c.setLineDash([]);
 		}
+		c.restore();
+	}
+
+	paintAlarm(c, x, y, r, a) {
+		const lw = clamp(r * 0.09, 1.35, 4.2);
+		bloom(c, x, y, r * 1.87, "255,106,6", 0.22 + 0.17 * sin(3 * a));
+		c.save();
+		c.translate(x, y);
+		c.rotate(PI / 4);
+		c.strokeStyle = "#ffac55";
+		c.lineWidth = lw;
+		const b = r * 0.91;
+		c.strokeRect(-b, -b, 2 * b, 2 * b);
+		c.restore();
+		disk(c, x, y, max(5, r * 0.55), "#47100a");
+		line(c, x, y - r * 0.35, x, y + r * 0.045, "#fff1ce", lw * 1.35);
+		disk(c, x, y + r * 0.26, lw * 0.78, "#fff1ce");
+	}
+
+	// A pod that should exist and does not is a cell with nothing inside.
+	paintOutline(c, p, x, y, r, t) {
+		const alpha = c.globalAlpha;
+		disk(c, x, y, r * 0.96, "rgba(14,5,8,0.72)");
+		c.globalAlpha = alpha * (0.86 + 0.14 * sin(1.7 * t + p.phase));
+		strokeArc(c, x, y, r, "#ffad50", clamp(r * 0.1, 1.4, 3.4));
+		c.globalAlpha *= 0.5;
+		strokeArc(c, x, y, r * 0.55, "#ffad50", clamp(r * 0.05, 0.8, 1.8));
+	}
+
+	// Joins the old and the new cell of a rollout. The neck gets thinner while the old cell fades.
+	paintNeck(c, mother, p, alpha) {
+		const dx = p.sx - mother.sx;
+		const dy = p.sy - mother.sy;
+		const d = hypot(dx, dy);
+		const small = min(p.sr, mother.sr);
+		if (d < max(p.sr, mother.sr)) return;
+		const [ux, uy] = [dx / d, dy / d];
+		const strength = clamp((mother.now.alpha - 0.3) / 0.7, 0, 1);
+		const waist = small * (0.14 + 0.36 * strength);
+		const edge = (item, side, sign) => {
+			const along = item.sr * 0.62 * side;
+			const across = item.sr * 0.66 * sign;
+			return [item.sx + ux * along - uy * across, item.sy + uy * along + ux * across];
+		};
+		const between = (mother.sr + (d - p.sr)) / 2;
+		const middle = (sign) => [mother.sx + ux * between - uy * waist * sign, mother.sy + uy * between + ux * waist * sign];
+
+		c.save();
+		if (mother.mode === 3) {
+			// The old cell is see-through now, so the neck ends at its rim.
+			c.beginPath();
+			c.rect(mother.sx - 2 * d, mother.sy - 2 * d, 4 * d, 4 * d);
+			c.arc(mother.sx, mother.sy, mother.sr, 0, TAU);
+			c.clip("evenodd");
+		}
+		c.globalAlpha = alpha * (0.45 + 0.55 * strength);
+		c.beginPath();
+		c.moveTo(...edge(mother, 1, 1));
+		c.quadraticCurveTo(...middle(1), ...edge(p, -1, 1));
+		c.lineTo(...edge(p, -1, -1));
+		c.quadraticCurveTo(...middle(-1), ...edge(mother, 1, -1));
+		c.closePath();
+		const across = c.createLinearGradient(...middle(1.6), ...middle(-1.6));
+		for (const [stop, color] of [
+			[0, "#ff5a52"],
+			[0.3, "#be021f"],
+			[0.6, "#5c0411"],
+			[1, "#e60920"],
+		]) {
+			across.addColorStop(stop, color);
+		}
+		c.fillStyle = across;
+		c.fill();
+		c.restore();
+	}
+
+	// A platelet is small and uneven. One that works puts out arms, like the ones that close a wound.
+	paintPlatelet(c, job, x, y, r, t, alpha = 1) {
+		const { phase } = job;
+		c.save();
+		c.globalAlpha = alpha * (job.suspended ? 0.5 : 1);
+		c.save();
+		c.translate(x, y);
+		c.rotate(job.rot + 0.24 * sin(t * 0.27 + phase));
+		if (job.running) {
+			c.beginPath();
+			for (let i = 0; i < 9; i++) {
+				const a = (i / 9) * TAU + 0.18 * sin(phase + i * 2.4);
+				const reach = r * (1.36 + 0.16 * sin(i * 2.1 + phase) + 0.07 * sin(t * 1.9 + i));
+				c.moveTo(r * 0.7 * cos(a - 0.2), r * 0.7 * sin(a - 0.2));
+				c.lineTo(reach * cos(a), reach * sin(a));
+				c.lineTo(r * 0.7 * cos(a + 0.2), r * 0.7 * sin(a + 0.2));
+			}
+			c.fillStyle = "#dcc0c2";
+			c.fill();
+		}
+		c.beginPath();
+		for (let i = 0; i < 48; i++) {
+			const a = (i / 48) * TAU;
+			const q = r * (0.88 + 0.12 * sin(2 * a + phase) + 0.07 * sin(3 * a - phase * 2));
+			c.lineTo(q * cos(a), q * sin(a));
+		}
+		c.closePath();
+		if (job.suspended) {
+			c.fillStyle = "#1d0d12";
+		} else {
+			c.fillStyle = radialGrad(c, -r * 0.2, -r * 0.3, r * 1.25, [
+				[0, "#f4dedd"],
+				[0.42, "#c39da2"],
+				[1, "#5f3a44"],
+			]);
+		}
+		c.fill();
+		c.strokeStyle = "#ecd3d3";
+		c.lineWidth = clamp(r * 0.09, 0.9, 2.4);
+		c.stroke();
+		if (!job.suspended) {
+			for (let i = 0; i < 6; i++) {
+				const a = phase + i * 2.4;
+				disk(c, r * 0.42 * cos(a), r * 0.42 * sin(a), max(0.6, r * 0.09), "#7c3f4d");
+			}
+		}
+		c.restore();
+		if (job.suspended) {
+			for (const side of [-1, 1]) line(c, x + side * r * 0.24, y - r * 0.36, x + side * r * 0.24, y + r * 0.36, "#ecd3d3", clamp(r * 0.2, 1.4, 5));
+		}
+		if (job.failing) this.paintAlarm(c, x, y, r * 1.1, t + phase);
 		c.restore();
 	}
 
@@ -451,8 +576,7 @@ export class MicroscopeRenderer {
 		}
 	}
 
-	drawVeins(activeEdges, podById, focusPod, clock, zoom) {
-		if (!activeEdges.length || !focusPod) return;
+	drawVeins(activeEdges, byId, clock, zoom) {
 		const g = this.ctx;
 
 		const pairCounts = new Map();
@@ -466,8 +590,8 @@ export class MicroscopeRenderer {
 
 		for (let idx = 0; idx < activeEdges.length; idx++) {
 			const e = activeEdges[idx];
-			const from = podById.get(e.fromPodId);
-			const to = podById.get(e.toPodId);
+			const from = byId.get(e.fromPodId);
+			const to = byId.get(e.toPodId);
 			if (!from || !to) continue;
 
 			const style = VEIN_STYLES[e.kind] || VEIN_STYLES.sibling;
@@ -534,7 +658,7 @@ export class MicroscopeRenderer {
 		g.textAlign = "center";
 		g.textBaseline = "middle";
 		const placed = [];
-		const allPods = [...podById.values()];
+		const cells = [...byId.values()];
 
 		for (const item of labelCandidates.slice(0, 6)) {
 			const text = trimLabel(item.label, 20);
@@ -544,8 +668,8 @@ export class MicroscopeRenderer {
 			const h = lf * 1.55;
 			const x = clamp(item.x, w * 0.5 + 6, this.width - w * 0.5 - 6);
 			const y = clamp(item.y, h * 0.5 + 4, this.height - h * 0.5 - 4);
-			const hitsPod = allPods.some((p) => abs(p.sx - x) < p.sr + w * 0.42 && abs(p.sy + p.sr * 0.2 - y) < p.sr + h * 0.7);
-			if (hitsPod) continue;
+			const hitsCell = cells.some((p) => abs(p.sx - x) < p.sr + w * 0.42 && abs(p.sy + p.sr * 0.2 - y) < p.sr + h * 0.7);
+			if (hitsCell) continue;
 			if (placed.some((p) => abs(p.x - x) < (p.w + w) * 0.54 && abs(p.y - y) < (p.h + h) * 0.6)) {
 				continue;
 			}
@@ -563,7 +687,7 @@ export class MicroscopeRenderer {
 		g.restore();
 	}
 
-	draw(nodes, picked, hover, clock, edges = [], podById = new Map(), options = {}, cam = { zoom: 1, tx: 0, ty: 0 }) {
+	draw({ nodes, platelets, picked, hover, clock, edges, byId, cam }, options) {
 		if (!this.deepField) return;
 		const g = this.ctx;
 		const W = this.width;
@@ -613,55 +737,54 @@ export class MicroscopeRenderer {
 				g.drawImage(this.getSkin(n.skinIndex), nx - R, ny - R, R * 2, R * 2);
 			}
 
-			for (const p of n.pods) {
+			for (const p of [...n.ghosts, ...n.pods]) {
 				const cpu = p.cpuMilli != null ? min(p.cpuMilli, 1000) : 90;
 				const tt = clock * (0.14 + cpu * 0.00094);
 				const a = tt + p.phase;
-				p.cx = n.x + (p.x + 0.023 * cos(a) + 0.012 * sin(tt * 1.71)) * n.r;
-				p.cy = n.y + (p.y + 0.028 * sin(a * 1.25)) * n.r;
-				p.cr = p.r * n.r * (1 + 0.03 * sin(clock * 1.23 + p.phase));
+				p.cx = n.x + (p.now.x + 0.023 * cos(a) + 0.012 * sin(tt * 1.71)) * n.r;
+				p.cy = n.y + (p.now.y + 0.028 * sin(a * 1.25)) * n.r;
+				p.cr = p.now.r * n.r * (1 + 0.03 * sin(clock * 1.23 + p.phase));
 				const [psx, psy] = this.worldToScreen(p.cx, p.cy, cam);
 				p.sx = psx;
 				p.sy = psy;
 				p.sr = p.cr * zoom;
 			}
 		}
-
-		// 4. Capillary veins for focused pod.
-		const focusPod = hover?.node ? hover : picked?.node ? picked : null;
-		let activeEdges = [];
-		const connectedIds = new Set();
-		if (focusPod && edges.length > 0) {
-			activeEdges = edges.filter((e) => e.fromPodId === focusPod.id || e.toPodId === focusPod.id);
-			if (activeEdges.length > 0) {
-				connectedIds.add(focusPod.id);
-				for (const e of activeEdges) {
-					connectedIds.add(e.fromPodId);
-					connectedIds.add(e.toPodId);
-				}
-			}
+		for (const job of platelets) {
+			[job.sx, job.sy] = this.worldToScreen(job.x + 2 * cos(clock * 0.21 + job.phase), job.y + 2.6 * sin(clock * 0.29 + job.phase), cam);
+			job.sr = job.r * zoom;
 		}
 
-		if (activeEdges.length > 0) {
-			this.drawVeins(activeEdges, podById, focusPod, clock, zoom);
-		}
+		// 4. Capillary veins for the focused cell.
+		const focus = [hover, picked].find((item) => item && !item.pods);
+		const activeEdges = focus ? edges.filter((e) => e.fromPodId === focus.id || e.toPodId === focus.id) : [];
+		const connectedIds = new Set(activeEdges.flatMap((e) => [e.fromPodId, e.toPodId]));
+		if (activeEdges.length > 0) this.drawVeins(activeEdges, byId, clock, zoom);
 
 		const dimUnrelated = activeEdges.length > 0 && options.dimUnrelated !== false;
+
+		const isOutside = (item) => item.sx + item.sr * 2 < 0 || item.sx - item.sr * 2 > W || item.sy + item.sr * 2 < 0 || item.sy - item.sr * 2 > H;
+		const presence = (item) => (!dimUnrelated || connectedIds.has(item.id) || needsHelp(item) ? 1 : 0.36);
+		const ringRelated = (item) => {
+			if (!dimUnrelated || !connectedIds.has(item.id) || item === focus) return;
+			strokeArc(g, item.sx, item.sy, max(7, item.sr * 1.3), "rgba(255,198,176,0.52)", clamp(1.1 * sqrt(zoom), 1.1, 2.2), 0, TAU);
+		};
+		for (const job of platelets) {
+			if (isOutside(job)) continue;
+			this.paintPlatelet(g, job, job.sx, job.sy, job.sr, clock, presence(job));
+			ringRelated(job);
+		}
 
 		// 5. Pods, rim grit, and node reticles at full vector/high-res crispness.
 		for (const n of nodes) {
 			const ph = (n.skinIndex % 10) * 1.13;
 			for (const p of n.pods) {
-				if (p.sx + p.sr * 2 < 0 || p.sx - p.sr * 2 > W || p.sy + p.sr * 2 < 0 || p.sy - p.sr * 2 > H) {
-					continue;
-				}
-				const isRelated = !dimUnrelated || connectedIds.has(p.id) || p.mode === 2;
-				const alpha = isRelated ? 1 : 0.36;
-				this.paintPod(g, p, p.sx, p.sy, p.sr, clock, alpha);
-
-				if (dimUnrelated && connectedIds.has(p.id) && p !== focusPod) {
-					strokeArc(g, p.sx, p.sy, max(7, p.sr * 1.3), "rgba(255,198,176,0.52)", clamp(1.1 * sqrt(zoom), 1.1, 2.2), 0, TAU);
-				}
+				if (p.mother && !isOutside(p)) this.paintNeck(g, p.mother, p, max(presence(p), presence(p.mother)));
+			}
+			for (const p of [...n.ghosts, ...n.pods]) {
+				if (isOutside(p)) continue;
+				this.paintPod(g, p, p.sx, p.sy, p.sr, clock, presence(p) * p.now.alpha);
+				ringRelated(p);
 			}
 
 			for (let j = 0; j < 21; j++) {
@@ -685,37 +808,53 @@ export class MicroscopeRenderer {
 		}
 
 		// 6. Crisp screen-space workload micro-labels (unlocking extra metric sub-lines on deep zoom).
-		const mf = clamp(W * 0.0085 * clamp(0.92 + zoom * 0.14, 1, 1.32), 9, 14);
+		const mf = microFont(W, zoom);
 		const showSubMetrics = zoom >= 2.15;
 		g.save();
 		g.textAlign = "center";
 		g.textBaseline = "top";
 		const placedMicro = [];
 
+		g.shadowColor = "rgba(9,5,7,0.96)";
+		g.shadowBlur = 4;
+		for (const job of platelets) {
+			const isFocus = job === picked || job === hover;
+			const isFaint = dimUnrelated && !connectedIds.has(job.id) && !job.failing && !isFocus;
+			if (isOutside(job) || (!job.hasLabel && !isFocus && zoom < 1.6)) continue;
+			const top = job.sy + (isFocus ? reticleRadius(job) : job.sr * (job.failing ? 1.45 : 1.12)) + 3;
+			g.globalAlpha = isFaint ? 0.4 : 1;
+			g.font = `${mf}px "OpenMono Kinky", monospace`;
+			g.fillStyle = isFocus ? "#fff4e6" : "rgba(236,198,200,0.92)";
+			g.fillText(trimLabel(job.name, PLATELET_NAME), job.sx, top);
+			g.fillStyle = job.failing ? "#ffbf75" : "rgba(205,166,171,0.95)";
+			g.fillText(job.note, job.sx, top + mf * 1.18);
+		}
+		g.globalAlpha = 1;
+
 		for (const n of nodes) {
 			const autoLabelNode = showMicroLabels && (n.pods.length <= 20 || zoom >= 1.6) && n.sr >= 85;
 			for (const p of n.pods) {
 				if (p.sx < -40 || p.sx > W + 40 || p.sy < -40 || p.sy > H + 40) continue;
-				const isFocus = p === picked || p === hover;
-				const isNeighbor = connectedIds.has(p.id);
+				const partner = p.mother || p.daughter;
+				if (partner && partner.y > p.y) continue; // One label below the pair is enough for both cells.
+				const focused = [picked, hover].find((item) => item && (item === p || item === partner));
+				const isNeighbor = connectedIds.has(p.id) || connectedIds.has(partner?.id);
 				if (!autoLabelNode && !isNeighbor) continue;
-				if (!isFocus && !isNeighbor && p.sr < 12) continue;
+				if (!focused && !isNeighbor && p.sr < 12) continue;
 
 				const text = trimLabel(p.shortName || p.name, zoom >= 2.2 ? 22 : 16);
 				g.font = `${mf}px "OpenMono Kinky", monospace`;
 				const tw = g.measureText(text).width;
 				const lx = p.sx;
-				const ly = p.sy + p.sr * 1.16 + 3;
+				const ly = max(p.sy + p.sr * 1.16, focused ? focused.sy + reticleRadius(focused) : 0) + 3;
 				const lh = showSubMetrics && p.sr >= 24 ? mf * 2.25 : mf * 1.25;
 
-				if (!isFocus && placedMicro.some((m) => abs(m.x - lx) < (m.w + tw) * 0.52 && abs(m.y - ly) < max(m.h, lh))) {
+				if (!focused && placedMicro.some((m) => abs(m.x - lx) < (m.w + tw) * 0.52 && abs(m.y - ly) < max(m.h, lh))) {
 					continue;
 				}
 				placedMicro.push({ x: lx, y: ly, w: tw, h: lh });
 
-				g.shadowColor = "rgba(9,5,7,0.96)";
-				g.shadowBlur = 4;
-				g.fillStyle = isFocus
+				g.fillStyle = focused
 					? "#fff4e6"
 					: isNeighbor
 						? "#ffd9cd"
@@ -724,10 +863,10 @@ export class MicroscopeRenderer {
 							: "rgba(236,198,200,0.84)";
 				g.fillText(text, lx, ly);
 
-				if (showSubMetrics && p.sr >= 24 && (!dimUnrelated || isNeighbor || isFocus)) {
+				if (showSubMetrics && p.sr >= 24 && (!dimUnrelated || isNeighbor || focused)) {
 					g.font = `${mf * 0.84}px "OpenMono Kinky", monospace`;
-					g.fillStyle = p.mode === 2 ? "#ffbf75" : "rgba(195,157,162,0.85)";
-					g.fillText(formatPodSub(p), lx, ly + mf * 1.15);
+					g.fillStyle = needsHelp(focused || p) ? "#ffbf75" : "rgba(195,157,162,0.85)";
+					g.fillText(formatPodSub(focused || p), lx, ly + mf * 1.15);
 				}
 			}
 		}
@@ -735,12 +874,12 @@ export class MicroscopeRenderer {
 
 		// 7. Crisp vector selection brackets and failure pulse halo.
 		for (const p of [picked, hover]) {
-			if (!p || !p.node) continue;
-			const r = max(9, p.sr * 1.52);
+			if (!p || p.pods) continue;
+			const r = reticleRadius(p);
 			this.drawReticle(p.sx, p.sy, r, "#fff9e8", clamp(S * 1.7 * sqrt(zoom), 1.35, 3.4));
 			if (p === picked) {
 				strokeArc(g, p.sx, p.sy, r + 2, "#ffdcc855", 0.9);
-				if (p.mode === 2) {
+				if (needsHelp(p)) {
 					const v = (clock * 0.67) % 1;
 					strokeArc(g, p.sx, p.sy, r + v * p.sr * 1.9, `rgba(255,159,61,${0.74 * (1 - v) ** 2})`, clamp(1.4 * sqrt(zoom), 1.4, 2.5));
 				}
@@ -767,7 +906,7 @@ export class MicroscopeRenderer {
 			// Hide off-screen node tags only if the whole membrane is completely outside view.
 			const outside = n.sx + n.sr * 1.2 < 0 || n.sx - n.sr * 1.2 > W || n.sy + n.sr * 1.2 < 0 || n.sy - n.sr * 1.2 > H;
 			const tooCrowded = nodes.length > MAX_LABELED_NODES && n.sr * 2 < w;
-			const matters = active || over || n.trouble || n.pods.some((p) => p.mode === 2);
+			const matters = active || over || n.trouble || n.pods.some(needsHelp);
 			if (outside || (tooCrowded && !matters)) {
 				n.hit = null;
 				continue;
@@ -804,17 +943,18 @@ export class MicroscopeRenderer {
 		c.clearRect(0, 0, 144, 144);
 		if (!item) return;
 
-		if (item.node) {
-			this.paintPod(c, item, 72, 72, 41, 0, 1);
-			for (let i = 0; i < 4; i++) {
-				strokeArc(c, 72, 72, 68, "#81323b", 2, (i * PI) / 2 - 0.56, (i * PI) / 2 + 0.56);
-			}
-		} else {
+		if (item.pods) {
 			c.drawImage(this.getSkin(item.skinIndex), -10, -10, 164, 164);
+			return;
+		}
+		if (item.node) this.paintPod(c, item, 72, 72, 41, 0, restingAlpha(item));
+		else this.paintPlatelet(c, item, 72, 72, 34, 0);
+		for (let i = 0; i < 4; i++) {
+			strokeArc(c, 72, 72, 68, "#81323b", 2, (i * PI) / 2 - 0.56, (i * PI) / 2 + 0.56);
 		}
 	}
 
-	hitTest(nodes, clientX, clientY) {
+	hitTest(nodes, platelets, clientX, clientY) {
 		const rect = this.canvas.getBoundingClientRect();
 		const x = clientX - rect.left;
 		const y = clientY - rect.top;
@@ -826,6 +966,8 @@ export class MicroscopeRenderer {
 				return n;
 			}
 		}
+		const job = platelets.find((item) => hypot(x - item.sx, y - item.sy) < max(12, item.sr * 1.35));
+		if (job) return job;
 		for (const n of nodes) {
 			if (hypot(x - n.sx, y - n.sy) > n.sr * 1.06) continue;
 			let closest = null;

@@ -125,8 +125,6 @@ func Snapshot(id string) (*model.ClusterSnapshot, error) {
 	eksSuffixes := []int{17, 26, 54, 32, 71, 48, 83}
 
 	nodes := make([]model.NodeInfo, 0, len(spec.counts))
-	totalPods := 0
-	totalReady := 0
 	issue := 0
 
 	for i, count := range spec.counts {
@@ -140,7 +138,6 @@ func Snapshot(id string) (*model.ClusterSnapshot, error) {
 		load := int(math.Floor(28 + rng.next()*60))
 		mem := int(math.Floor(30 + rng.next()*57))
 		nodePods := make([]model.PodInfo, 0, count)
-		readyOnNode := 0
 
 		var reqCPU, reqMem int64
 		for j := 0; j < count; j++ {
@@ -194,7 +191,6 @@ func Snapshot(id string) (*model.ClusterSnapshot, error) {
 				mode = model.PodModeStarting
 				status = "ContainerCreating"
 			} else {
-				readyOnNode++
 				c := cpuVal
 				m := memBytes
 				cpuPtr = &c
@@ -328,9 +324,6 @@ func Snapshot(id string) (*model.ClusterSnapshot, error) {
 			})
 		}
 
-		totalPods += len(nodePods)
-		totalReady += readyOnNode
-
 		l := load
 		m := mem
 		allocCPU := int64(8000)
@@ -353,39 +346,39 @@ func Snapshot(id string) (*model.ClusterSnapshot, error) {
 			UsedMemBytes:   &usedMem,
 			ReqCPUMilli:    reqCPU,
 			ReqMemBytes:    reqMem,
-			PodsReady:      readyOnNode,
-			PodsTotal:      len(nodePods),
-			CPUHistory:     makeSpark(int64(load), 24, 0.1, aux),
-			MemHistory:     makeSpark(int64(mem), 24, 0.05, aux),
+			CPUHistory:     makeSpark(usedCPU, 24, 0.1, aux),
+			MemHistory:     makeSpark(usedMem, 24, 0.05, aux),
 			Pods:           nodePods,
 		})
 	}
 
-	edges := buildSimEdges(nodes)
-
-	return &model.ClusterSnapshot{
-		Source:        "simulation",
-		ContextID:     spec.id,
-		ClusterName:   spec.cluster,
-		Distro:        spec.label,
-		NodeCount:     len(nodes),
-		PodsReady:     totalReady,
-		PodsTotal:     totalPods,
-		NotReadyCount: totalPods - totalReady,
-		MetricsReady:  true,
-		UpdatedAt:     now,
-		Nodes:         nodes,
-		Edges:         edges,
-	}, nil
+	snap := &model.ClusterSnapshot{
+		Source:       "simulation",
+		ContextID:    spec.id,
+		ClusterName:  spec.cluster,
+		Distro:       spec.label,
+		NodeCount:    len(nodes),
+		MetricsReady: true,
+		UpdatedAt:    now,
+		Nodes:        nodes,
+		Edges:        buildSimEdges(nodes),
+	}
+	addWorkloads(snap)
+	return snap, nil
 }
 
-// Events returns realistic synthetic events for a simulated pod or node.
+// Events returns realistic synthetic events for a simulated pod, node, or workload.
 func Events(kind, name string) []model.EventInfo {
 	lower := strings.ToLower(name)
-	if kind == "Node" {
+	switch kind {
+	case "Node":
 		return []model.EventInfo{
 			{Type: "Normal", Reason: "NodeReady", Message: "kubelet is posting ready status", Count: 1, AgeSec: 7200},
 		}
+	case "CronJob":
+		return scheduledJobEvents(name)
+	case "DaemonSet", "ReplicaSet":
+		return refusalEvents(name)
 	}
 	if strings.HasPrefix(lower, "checkout-b6a48") || strings.Contains(lower, "b6a") {
 		return []model.EventInfo{

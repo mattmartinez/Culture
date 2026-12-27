@@ -52,7 +52,7 @@
 		</div>
 
 		<div id="view">
-			<canvas id="scope" aria-label="Kubernetes node membranes containing pod cells. Scroll to zoom, drag to pan, and use arrow keys to inspect pods." tabindex="0"></canvas>
+			<canvas id="scope" aria-label="Kubernetes node membranes containing pod cells, with scheduled jobs between them. Scroll to zoom, drag to pan, use arrow keys to inspect pods, and press j for scheduled jobs." tabindex="0"></canvas>
 			<button id="zoom-pill" type="button" hidden title="Reset zoom and pan (0)">1.0×</button>
 			<div id="tooltip" hidden></div>
 			<div id="banner" hidden></div>
@@ -95,8 +95,10 @@
 				<span class="key"><i></i>Ready</span>
 				<span class="key"><i class="pending"></i>Starting</span>
 				<span class="key"><i class="fault"></i>Failing</span>
+				<span class="key" id="key-missing" hidden><i class="missing"></i>Missing</span>
 				<span class="key cue-key"><i class="edge-cue"></i>Gateway</span>
 				<span class="key cue-key"><i class="storage-cue"></i>Storage</span>
+				<span class="key cue-key" id="key-job" hidden><i class="job"></i>CronJob</span>
 				<span id="help">Select a pod or node · Press i for details</span>
 			</div>
 

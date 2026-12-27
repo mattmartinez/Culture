@@ -26,6 +26,9 @@ type podHealth struct {
 }
 
 func classifyPod(p kubePod, now time.Time) podHealth {
+	if p.absence != nil {
+		return podHealth{mode: model.PodModeMissing, status: p.absence.status}
+	}
 	restarts, lastEnd := countRestarts(p)
 	h := podHealth{restarts: restarts}
 	if lastEnd != nil {
@@ -142,23 +145,37 @@ func lastProgress(p kubePod) time.Time {
 
 // replacedPods returns the IDs of failed pods whose work other pods have taken over.
 // Kubernetes keeps such a pod after an eviction or a failed job run.
-func replacedPods(pods []kubePod, now time.Time) map[string]bool {
+func replacedPods(objs clusterObjects, now time.Time) map[string]bool {
 	newestReady := make(map[string]time.Time)
 	newestSuccess := make(map[string]time.Time)
-	for _, p := range pods {
+	note := func(newest map[string]time.Time, key string, at time.Time) {
+		if at.After(newest[key]) {
+			newest[key] = at
+		}
+	}
+	for _, p := range objs.pods {
 		key, isJob := replacementKey(p)
 		created := parseTime(p.Metadata.CreationTimestamp)
 		isReady := p.Metadata.DeletionTimestamp == "" && findCondition(p.Status.Conditions, "Ready").Status == "True"
-		if isJob && p.Status.Phase == "Succeeded" && created.After(newestSuccess[key]) {
-			newestSuccess[key] = created
+		if isJob && p.Status.Phase == "Succeeded" {
+			note(newestSuccess, key, created)
 		}
-		if !isJob && isReady && created.After(newestReady[key]) {
-			newestReady[key] = created
+		if !isJob && isReady {
+			note(newestReady, key, created)
 		}
+	}
+	// Kubernetes can remove the pod of a run that succeeded, or the whole run.
+	for _, job := range objs.jobs {
+		if findCondition(job.Status.Conditions, "Complete").Status == "True" {
+			note(newestSuccess, jobKey(job.Metadata.Namespace, job.Metadata.Name), parseTime(job.Metadata.CreationTimestamp))
+		}
+	}
+	for _, cj := range objs.cronJobs {
+		note(newestSuccess, jobKey(cj.Metadata.Namespace, cj.Metadata.Name), parseTime(cj.Status.LastSuccessfulTime))
 	}
 
 	replaced := make(map[string]bool)
-	for _, p := range pods {
+	for _, p := range objs.pods {
 		key, isJob := replacementKey(p)
 		if key == "" || p.Status.Phase != "Failed" {
 			continue
@@ -177,19 +194,23 @@ func replacedPods(pods []kubePod, now time.Time) map[string]bool {
 
 var runNumber = regexp.MustCompile(`-\d+$`)
 
+// jobKey groups the runs of a job. A CronJob names each run after itself plus a number.
+func jobKey(namespace, name string) string {
+	return namespace + "/Job/" + runNumber.ReplaceAllString(name, "")
+}
+
 // replacementKey groups the pods that can stand in for each other. It returns an empty key for a pod
 // that nothing replaces, such as a StatefulSet pod, which has its own identity and data.
 func replacementKey(p kubePod) (key string, isJob bool) {
-	kind, name := resolveOwner(p)
-	group := p.Metadata.Namespace + "/" + kind + "/"
-	switch kind {
+	owner := p.lineage
+	group := p.Metadata.Namespace + "/" + owner.kind + "/" + owner.name
+	switch owner.kind {
 	case "Deployment", "ReplicaSet":
-		return group + name, false
+		return group, false
 	case "DaemonSet":
-		return group + name + "/" + p.Spec.NodeName, false
-	case "Job":
-		// A CronJob names each Job after itself plus a run number.
-		return group + runNumber.ReplaceAllString(name, ""), true
+		return group + "/" + p.Spec.NodeName, false
+	case "Job", "CronJob":
+		return jobKey(p.Metadata.Namespace, owner.name), true
 	}
 	return "", false
 }

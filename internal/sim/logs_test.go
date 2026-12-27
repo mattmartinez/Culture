@@ -20,7 +20,7 @@ func TestLogsFitHowTheContainerEnded(t *testing.T) {
 				c := p.Containers[0]
 				query := model.LogQuery{Namespace: p.NS, Pod: p.Name, Container: c.Name, Earlier: c.EarlierRun != nil}
 				part, err := Logs(context.Background(), scene.ID, query)
-				if p.Mode == model.PodModeStarting {
+				if p.Mode == model.PodModeStarting || p.Mode == model.PodModeMissing {
 					if err == nil {
 						t.Errorf("%s: a container that has not started has a log", p.Name)
 					}

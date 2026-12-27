@@ -1,6 +1,7 @@
 import { button, el } from "./dom.js";
-import { ageAt, formatAge, formatClock, formatCPU, formatMemory, formatPercent, shortImage } from "./format.js";
+import { ageAt, formatAge, formatClock, formatCPU, formatMemory, formatMoment, shortImage } from "./format.js";
 import { describeRun } from "./runs.js";
+import { copiesOf, podOfRun } from "./workloads.js";
 
 const VEIN_KIND_LABELS = {
 	ingress: "Ingress",
@@ -9,21 +10,32 @@ const VEIN_KIND_LABELS = {
 	storage: "Storage",
 	service: "Service",
 	sibling: "Group",
+	run: "Run",
 };
 
 const SOURCES_BEHIND_VEINS = ["services", "ingresses", "volume claims", "certificates"];
 
-// Each tab returns the elements to show. Buttons name the pod they open in data-select.
+// Each tab returns the elements to show. Buttons name the pod or job they open in data-select.
 export function drawerContents(view) {
-	if (!view.item) {
+	const { item, tab } = view;
+	if (!item) {
 		return [el("p", "drawer-empty", "Select a pod or node to inspect its connections, spec, and telemetry.")];
 	}
-	const isPod = !!view.item.node;
-	if (view.tab === "connections") return isPod ? podConnections(view) : nodeWorkloads(view);
-	if (view.tab === "spec") return isPod ? podSpec(view) : nodeSpec(view);
+	const tabs = item.pods ? nodeTabs : item.node ? podTabs : jobTabs;
+	if (tab !== "live") return tabs[tab](view);
 	const replayNote = view.isReplaying ? el("p", "log-note", "Events and logs come from the live cluster, not the recording.") : null;
-	return isPod ? [podHistory(view), replayNote, eventList(view), logSection(view)].filter(Boolean) : [nodeHistory(view), replayNote, eventList(view)].filter(Boolean);
+	const [history, logs] = tabs.live(view);
+	return [history, replayNote, eventList(view), logs].filter(Boolean);
 }
+
+const nodeTabs = { connections: nodeWorkloads, spec: nodeSpec, live: (view) => [nodeHistory(view)] };
+const podTabs = {
+	connections: podConnections,
+	spec: podSpec,
+	// A missing pod uses nothing and prints nothing.
+	live: (view) => (view.item.mode === 4 ? [] : [podHistory(view), logSection(view)]),
+};
+const jobTabs = { connections: jobRuns, spec: jobSpec, live: () => [] };
 
 function podButton(pod, left, meta) {
 	const btn = button("vein-item", left, el("span", "vein-meta", meta));
@@ -39,15 +51,15 @@ function nodeWorkloads({ item }) {
 	const rows = item.pods.slice(0, 12).map((p) => {
 		const cue = p.hasLoadBalancer ? "loadbalancer" : p.hasIngress ? "ingress" : p.hasStorage ? "storage" : "sibling";
 		const left = el("span", "vein-left", el("i", `vein-dot ${cue}`), el("span", "vein-name", `${p.ns} / ${p.shortName}`));
-		return podButton(p, left, `${formatCPU(p.cpuMilli)} · ${formatMemory(p.memBytes)}`);
+		return podButton(p, left, p.mode === 4 ? p.status : `${formatCPU(p.cpuMilli)} · ${formatMemory(p.memBytes)}`);
 	});
 	return [el("div", "drawer-grid", section(`Workloads on ${item.name} (${item.pods.length})`, el("div", "vein-list", ...rows)))];
 }
 
-function podConnections({ item, edges, podById, missing }) {
+function podConnections({ item, edges, byId, missing, why }) {
 	const rows = edges.flatMap((e) => {
 		const outgoing = e.fromPodId === item.id;
-		const other = podById.get(outgoing ? e.toPodId : e.fromPodId);
+		const other = byId.get(outgoing ? e.toPodId : e.fromPodId);
 		if (!other) return [];
 		const name = el("span", "vein-name", `${outgoing ? "to" : "from"} ${other.shortName}`);
 		const btn = podButton(other, el("span", "vein-left", el("i", `vein-dot ${e.kind}`), name), `${VEIN_KIND_LABELS[e.kind] || e.kind} · ${e.label}`);
@@ -88,7 +100,38 @@ function podConnections({ item, edges, podById, missing }) {
 			? el("div", "chip-list", ...chips)
 			: el("p", "drawer-empty", "No services, ingresses, or mounted volumes attached."),
 	);
-	return [el("div", "drawer-grid", veins, resources)];
+	const reason = item.mode === 4 && why ? section("Why it is missing", el("p", "log-note strong", why)) : null;
+	return [reason, el("div", "drawer-grid", veins, resources)].filter(Boolean);
+}
+
+function jobRuns({ item, pods, moment, why }) {
+	const rows = item.runs.map((run) => {
+		const took = run.endedAt ? `took ${formatAge(ageAt(run.endedAt, run.startedAt))}` : `for ${formatAge(ageAt(moment, run.startedAt))}`;
+		const left = el("span", "vein-left", el("i", `vein-dot ${run.failed ? "failed" : "run"}`), el("span", "vein-name", run.status));
+		const meta = `${formatMoment(Date.parse(run.startedAt), Date.parse(moment))} · ${took}`;
+		const pod = podOfRun(item, run, pods);
+		if (!pod) return el("div", "vein-item", left, el("span", "vein-meta", meta));
+		const btn = podButton(pod, left, meta);
+		btn.dataset.focus = "true";
+		return btn;
+	});
+	const reason = why ? section("Why it can't start a pod", el("p", "log-note strong", why)) : null;
+	const list = rows.length > 0 ? el("div", "vein-list", ...rows) : el("p", "drawer-empty", "Kubernetes keeps no run of this job.");
+	return [reason, section("Runs", list)].filter(Boolean);
+}
+
+function jobSpec({ item, moment }) {
+	const time = (timestamp) => (timestamp ? `${formatMoment(Date.parse(timestamp), Date.parse(moment))} · ${formatAge(ageAt(moment, timestamp))} ago` : "Never");
+	return [
+		facts(
+			["Schedule", item.schedule],
+			["Time zone", item.timeZone || "Same as the cluster"],
+			["Suspended", item.suspended ? "Yes" : "No"],
+			["Last success", time(item.lastSuccessAt)],
+			["Last run", time(item.lastRunAt)],
+			["Age", formatAge(ageAt(moment, item.createdAt))],
+		),
+	];
 }
 
 function missingNote(missing) {
@@ -103,11 +146,11 @@ export function listOf(names) {
 }
 
 function facts(...pairs) {
-	return el("div", "spec-facts", ...pairs.map(([label, value]) => el("div", "spec-fact", el("small", "", label), el("b", "", value))));
+	return el("div", "spec-facts", ...pairs.filter(Boolean).map(([label, value]) => el("div", "spec-fact", el("small", "", label), el("b", "", value))));
 }
 
 function nodeSpec({ item, moment }) {
-	const byMemory = [...item.pods].sort((a, b) => (b.memBytes || 0) - (a.memBytes || 0)).slice(0, 6);
+	const byMemory = item.pods.filter((p) => p.mode !== 4).sort((a, b) => (b.memBytes || 0) - (a.memBytes || 0)).slice(0, 6);
 	const rows = byMemory.map((p) =>
 		podButton(p, el("span", "vein-name", `${p.ns} / ${p.shortName}`), `${formatMemory(p.memBytes)} · ${formatCPU(p.cpuMilli)} · ${p.restarts} restarts`),
 	);
@@ -126,7 +169,8 @@ function nodeSpec({ item, moment }) {
 	];
 }
 
-function podSpec({ item, moment }) {
+function podSpec({ item, pods, moment }) {
+	const copies = copiesOf(item, pods);
 	const single = item.containers.length === 1;
 	const containers = item.containers.map((c) => {
 		const state = el("span", c.ready ? "container-ready" : "container-waiting", `· ${c.state}`);
@@ -146,6 +190,9 @@ function podSpec({ item, moment }) {
 	return [
 		facts(
 			["Owner", item.ownerKind ? `${item.ownerKind} / ${item.ownerName}` : "Standalone pod"],
+			copies && ["Copies ready", `${copies.ready} / ${copies.wanted}`],
+			copies?.isRollout && ["Up to date", `${copies.upToDate} / ${copies.wanted}`],
+			item.outdated && ["Version", "Old"],
 			["Pod IP", item.podIp || "—"],
 			["Containers", `${item.readyContainers} / ${item.containerCount}`],
 			["QoS", item.qosClass || "—"],
@@ -184,8 +231,8 @@ function nodeHistory({ item }) {
 	return el(
 		"div",
 		"spark-grid",
-		sparkCard("Node CPU %", item.cpuHistory, `${formatPercent(item.cpuPercent)} · rolling samples`, 100),
-		sparkCard("Node memory %", item.memHistory, `${formatPercent(item.memPercent)} · rolling samples`, 100),
+		sparkCard("Node CPU", item.cpuHistory, `${formatCPU(item.usedCpuMilli)} of ${formatCPU(item.allocCpuMilli)}`, item.allocCpuMilli),
+		sparkCard("Node memory", item.memHistory, `${formatMemory(item.usedMemBytes)} of ${formatMemory(item.allocMemBytes)}`, item.allocMemBytes),
 	);
 }
 
@@ -292,7 +339,7 @@ function newLines({ lines, hidden, problem, words, readLines, healthyLines }, { 
 	if (lines.length === 0) return el("p", "drawer-empty", `Nothing new. The same kinds of lines appear in ${words}. ${compared}`);
 
 	const clock = (line) => (line.at ? formatClock(Date.parse(line.at)) : "—");
-	const beforeEnd = (line) => `${formatAge(Math.max(0, ageAt(end.endedAt, line.at)))} before end`;
+	const beforeEnd = (line) => `${formatAge(ageAt(end.endedAt, line.at))} before end`;
 	const rows = lines.map((line) => {
 		const row = button(
 			line.isProblem ? "event-row new-line warn" : "event-row new-line",

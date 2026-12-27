@@ -28,8 +28,9 @@ export function formatAge(sec) {
 }
 
 // The age of a timestamp at the moment the picture shows, which is in the past during playback.
+// The clock of a cluster can run ahead, and then nothing is younger than 0 seconds.
 export function ageAt(moment, timestamp) {
-	return timestamp ? (Date.parse(moment) - Date.parse(timestamp)) / 1000 : null;
+	return timestamp ? Math.max(0, Date.parse(moment) - Date.parse(timestamp)) / 1000 : null;
 }
 
 export function formatClock(ms) {

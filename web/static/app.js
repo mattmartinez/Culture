@@ -4,6 +4,7 @@ import { ageAt, formatAge, formatCPU, formatMemory, formatMoment, formatPercent,
 import { hashUnit, Places } from "./layout.js";
 import { Link } from "./link.js";
 import { LogReader } from "./logs.js";
+import { Motion } from "./motion.js";
 import { MicroscopeRenderer } from "./renderer.js";
 import { lastEndedRun } from "./runs.js";
 import {
@@ -19,6 +20,7 @@ import {
 	timeAtFraction,
 	timelineWindow,
 } from "./timeline.js";
+import { attentionLabel, attentionList, copiesOf, eventSource, heirOf, isFailedJob, needsEventsForWhy, successNote, whyMissing } from "./workloads.js";
 
 const TAU = 2 * Math.PI;
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -40,6 +42,8 @@ const EVENTS_REFRESH_MS = 8000;
 const TIMELINE_REFRESH_MS = 60_000;
 const PLAYBACK_TICK_MS = 250;
 const AWAY_MIN_MS = 30 * 60_000;
+const SEEN_STEP_MS = 30_000;
+const LONGEST_MOVE_MS = 2 * 60_000; // Between two pictures further apart, cells would only fly around.
 
 const POD_DEFAULTS = {
 	lastExit: "",
@@ -55,6 +59,7 @@ const POD_DEFAULTS = {
 	cpuHistory: [],
 	memHistory: [],
 };
+const JOB_DEFAULTS = { timeZone: "", failing: false, running: false, suspended: false, runs: [] };
 const NODE_DEFAULTS = { kubeletVersion: "", roles: [], warnings: [], reqCpuMilli: 0, reqMemBytes: 0, cpuHistory: [], memHistory: [] };
 
 const state = {
@@ -74,12 +79,14 @@ const state = {
 	timelineMarkCount: -1,
 	timelineLoadedAt: 0,
 	awaySinceMs: 0,
+	notedAt: 0,
 	summaryMark: null,
 	replay: null,
 	tlDragging: false,
 	nodes: [],
 	pods: [],
-	podById: new Map(),
+	platelets: [], // the scheduled jobs
+	byId: new Map(), // pods and scheduled jobs
 	edges: [],
 	problems: [],
 	picked: null,
@@ -88,8 +95,9 @@ const state = {
 	stale: false,
 	clock: 0,
 	lastFrame: 0,
-	podTraits: new Map(),
+	traits: new Map(),
 	places: new Map(),
+	motion: new Motion(),
 	drawerOpen: false,
 	drawerTab: "connections",
 	drawerShows: "",
@@ -104,8 +112,9 @@ const link = new Link({ onSnapshot: receiveLiveSnapshot, onChange: showLink });
 const logReader = new LogReader({ read: readLog, onChange: redrawLiveTab });
 const seenLogs = new WeakSet();
 
-function getPodTraits(id) {
-	let t = state.podTraits.get(id);
+// Every cell keeps its own look, whatever the cluster does.
+function traitsOf(id) {
+	let t = state.traits.get(id);
 	if (!t) {
 		t = {
 			phase: hashUnit(id, 11) * TAU,
@@ -114,7 +123,7 @@ function getPodTraits(id) {
 			tone: hashUnit(id, 71),
 			vr: hashUnit(id, 97),
 		};
-		state.podTraits.set(id, t);
+		state.traits.set(id, t);
 	}
 	return t;
 }
@@ -190,8 +199,8 @@ function zoomCenter(factor) {
 
 function focusCameraOn(item) {
 	if (!item || state.cam.targetZoom <= 1.05) return;
-	const wx = item.node ? item.cx : item.x;
-	const wy = item.node ? item.cy : item.y;
+	const wx = item.cx ?? item.x;
+	const wy = item.cy ?? item.y;
 	if (!wx && !wy) return;
 	const sx = wx * state.cam.targetZoom + state.cam.targetTx;
 	const sy = wy * state.cam.targetZoom + state.cam.targetTy;
@@ -238,7 +247,7 @@ function stepCamera() {
 }
 
 function redrawFrame() {
-	renderer.draw(state.nodes, state.picked, state.hover, state.clock, state.edges, state.podById, renderOptions(), state.cam);
+	renderer.draw(state, renderOptions());
 }
 
 function updatePlayButton() {
@@ -327,7 +336,8 @@ function openContext(id) {
 function placesFor(snap) {
 	const key = `${state.mode}|${snap.contextId}`;
 	if (!state.places.has(key)) state.places.set(key, new Places());
-	return state.places.get(key);
+	const live = state.places.get(key);
+	return state.replay ? (state.replay.places ??= live.copy()) : live;
 }
 
 function nodeTrouble(node) {
@@ -357,24 +367,28 @@ function applySnapshot(snap, { selectId = "" } = {}) {
 	const nodes = snap.nodes.map((raw) => {
 		const node = { ...NODE_DEFAULTS, ...raw, hit: null };
 		node.trouble = nodeTrouble(node);
-		node.pods = raw.pods.map((p) => ({ ...POD_DEFAULTS, ...p, ...getPodTraits(p.id), node }));
+		node.pods = raw.pods.map((p) => ({ ...POD_DEFAULTS, ...p, ...traitsOf(p.id), node }));
 		return node;
 	});
 	const pods = nodes.flatMap((n) => n.pods);
-	const podById = new Map(pods.map((p) => [p.id, p]));
-	const findById = (id) => (id ? podById.get(id) || nodes.find((n) => n.id === id) || null : null);
+	const platelets = (snap.cronJobs || []).map((raw) => ({ ...JOB_DEFAULTS, ...raw, ...traitsOf(raw.id), shortName: raw.name, note: successNote(raw, snap.updatedAt) }));
+	const byId = new Map([...pods, ...platelets].map((item) => [item.id, item]));
+	const findById = (id) => (id ? byId.get(id) || nodes.find((n) => n.id === id) || null : null);
 	const findAgain = (item) => item && findById(item.id);
 
-	const before = { problems: state.problems.length, status: state.picked?.status, pickedId: state.picked?.id };
-	const attention = [...nodes.filter((n) => n.trouble), ...pods.filter((p) => p.mode === 2), ...pods.filter((p) => p.mode === 1)];
+	const before = { problems: attentionLabel(state.problems), status: state.picked?.status, pickedId: state.picked?.id };
 	const isUpdate = state.snapshot !== null;
-	Object.assign(state, { snapshot: snap, nodes, pods, podById, edges: snap.edges || [], problems: attention });
+	const passedMs = isUpdate ? Date.parse(snap.updatedAt) - Date.parse(state.snapshot.updatedAt) : 0;
+	const isJump = !isUpdate || !isMoving() || Math.abs(passedMs) > LONGEST_MOVE_MS;
+	Object.assign(state, { snapshot: snap, nodes, pods, platelets, byId, edges: snap.edges || [], problems: attentionList(nodes, pods, platelets) });
 
-	placesFor(snap).settle(nodes, snap.source !== "simulation");
-	placeNodes();
+	placesFor(snap).settle(nodes, snap.source !== "simulation", passedMs < 0);
+	state.motion.follow(nodes, { isJump });
+	placeCells();
 	showCounts(snap);
 
-	state.picked = findById(selectId) || findAgain(state.picked) || firstPick(snap);
+	const heir = state.picked?.node && heirOf(state.picked, pods, platelets);
+	state.picked = findById(selectId) || findAgain(state.picked) || heir || firstPick(snap);
 	if (state.picked?.id !== before.pickedId) logReader.reset();
 	state.hover = findAgain(state.hover);
 	showTooltip();
@@ -383,25 +397,20 @@ function applySnapshot(snap, { selectId = "" } = {}) {
 	if (!isUpdate || state.replay) return;
 	if (state.picked && before.status !== undefined && before.status !== state.picked.status) {
 		announce(`${state.picked.name} is now ${state.picked.status}.`);
-	} else if (before.problems !== attention.length) {
-		announce(attentionLabel());
+	} else if (before.problems !== attentionLabel(state.problems)) {
+		announce(attentionLabel(state.problems));
 	}
 }
 
 function firstPick(snap) {
 	// In live healthy clusters, default to an edge gateway pod (like traefik) so veins appear immediately.
 	const gateway = snap.source === "simulation" ? null : state.pods.find((p) => p.hasLoadBalancer);
-	return state.problems.find((p) => p.node) || state.problems[0] || gateway || state.pods[0] || state.nodes[0] || null;
+	return state.problems.find((p) => p.mode === 2 || p.mode === 4) || state.problems[0] || gateway || state.pods[0] || state.nodes[0] || null;
 }
 
-function placeNodes() {
+function placeCells() {
 	if (!renderer.fit() || !state.snapshot) return;
-	placesFor(state.snapshot).layoutNodes(state.nodes, renderer.width, renderer.height, renderer.small);
-}
-
-function attentionLabel() {
-	const count = state.problems.length;
-	return `${count} ${state.problems.some((p) => !p.node) ? (count === 1 ? "needs attention" : "need attention") : "not ready"}`;
+	placesFor(state.snapshot).layout(state.nodes, state.platelets, renderer.width, renderer.height, renderer.small);
 }
 
 function showCounts(snap) {
@@ -411,30 +420,39 @@ function showCounts(snap) {
 	setText($("nodes-label"), snap.nodeCount === 1 ? "node" : "nodes");
 	setText($("count"), `${snap.podsReady} / ${snap.podsTotal}`);
 	const clear = state.problems.length === 0;
-	setText($("acount"), clear ? attentionLabel() : `${attentionLabel()} ›`);
+	const label = attentionLabel(state.problems);
+	setText($("acount"), clear ? label : `${label} ›`);
 	$("alerts").disabled = clear;
 	$("alerts").classList.toggle("clear", clear);
+	$("alerts").classList.toggle("calm", !clear && state.problems.every((p) => p.mode === 1));
+	$("key-missing").hidden = !state.pods.some((p) => p.mode === 4);
+	$("key-job").hidden = state.platelets.length === 0;
 
 	const missing = snap.missing || [];
 	setText($("help"), missing.length > 0 ? `Can't read ${listOf(missing.map((m) => m.source))}` : HELP);
 	$("help").title = missing.map((m) => `${m.source}: ${m.reason}`).join("\n");
 }
 
-function getEdgesForPod(pod) {
-	if (!pod?.node) return [];
-	return state.edges.filter((e) => e.fromPodId === pod.id || e.toPodId === pod.id);
+function edgesOf(item) {
+	return item ? state.edges.filter((e) => e.fromPodId === item.id || e.toPodId === item.id) : [];
 }
 
 function select(item) {
 	if (state.picked?.id !== item?.id) logReader.reset();
 	state.picked = item;
 	renderInspector();
-	if (item) announce(`${item.name}, ${item.node ? item.status : item.trouble || item.status}`);
+	if (item) announce(`${item.name}, ${item.trouble || item.status}`);
+}
+
+// The events are from now, so during playback they can't explain a pod that was missing back then.
+function whyOf(item) {
+	return item ? whyMissing(item, state.replay ? null : state.eventsCache.get(cacheKey(item))) : "";
 }
 
 function inspectorStats(item) {
 	const moment = state.snapshot.updatedAt;
-	if (!item.node) {
+	const since = (timestamp, otherwise) => (timestamp ? `${formatAge(ageAt(moment, timestamp))} ago` : otherwise);
+	if (item.pods) {
 		return [
 			["Pods ready", `${item.podsReady} / ${item.podsTotal}`],
 			["CPU", formatPercent(item.cpuPercent)],
@@ -442,7 +460,18 @@ function inspectorStats(item) {
 			["Age", formatAge(ageAt(moment, item.createdAt))],
 		];
 	}
-	const lastRestart = item.lastRestartAt ? ` · ${formatAge(ageAt(moment, item.lastRestartAt))} ago` : "";
+	const why = ["Why", whyOf(item) || "—"];
+	if (!item.node) {
+		const lastRun = ["Last run", since(item.lastRunAt, "Never")];
+		return [["Last success", since(item.lastSuccessAt, "Never")], ["Schedule", item.schedule], needsEventsForWhy(item) ? why : lastRun];
+	}
+	if (item.mode === 4) {
+		const copies = copiesOf(item, state.pods);
+		const { since: missingSince } = item.absence;
+		const time = isFailedJob(item) ? ["Failed", since(missingSince, "—")] : ["Missing for", formatAge(ageAt(moment, missingSince))];
+		return copies ? [["Copies ready", `${copies.ready} / ${copies.wanted}`], time, why] : [time, why];
+	}
+	const lastRestart = item.lastRestartAt ? ` · ${since(item.lastRestartAt)}` : "";
 	const restarts = ["Restarts", String(item.restarts), lastRestart, lastEndedRun(item) ? "why-restarted" : ""];
 	if (item.mode === 2) {
 		return [["Node", item.nodeName || "—"], ["Last exit", item.lastExit || "—"], restarts];
@@ -457,18 +486,21 @@ function inspectorStats(item) {
 
 function renderInspector() {
 	const item = state.picked;
-	const isPod = !!item?.node;
 	setText($("path"), item ? item.name : "No workloads");
-	setText($("kind"), !item ? "Cluster" : isPod ? item.ns : item.virtualGroup ? "Pending" : "Node");
-	setText($("status"), !item ? "Empty" : (!isPod && item.trouble) || item.status);
-	$("status").className = item && (isPod ? item.mode === 2 : item.trouble || !item.ready) ? "warn" : "";
+	setText($("kind"), describeKind(item));
+	setText($("status"), item ? item.trouble || item.status : "Empty");
+	const isBad = item && (item.pods ? item.trouble || !item.ready : item.mode === 2 || item.mode === 4 || item.failing);
+	$("status").className = isBad ? "warn" : "";
 
 	const stats = item ? inspectorStats(item) : [];
+	const longest = Math.max(...stats.map(([, value]) => value.length));
 	patchChildren(
 		$("metrics"),
 		stats.map(([label, value, detail, action]) => {
 			const text = el("b", "", value, detail ? el("span", "dim", detail) : null);
-			if (!action) return el("div", "", el("small", "", label), text);
+			const isLongest = value.length === longest;
+			if (isLongest) text.title = value;
+			if (!action) return el("div", isLongest ? "longest" : "", el("small", "", label), text);
 			const btn = button("stat-link", text);
 			btn.id = action;
 			btn.title = "Show why it restarted";
@@ -476,18 +508,29 @@ function renderInspector() {
 		}),
 	);
 
-	const linkCount = getEdgesForPod(item).length;
+	const linkCount = edgesOf(item).length;
 	setText($("details-label"), linkCount > 0 ? `Details · ${linkCount}` : "Details");
-	const canPage = item && (isPod ? state.pods : state.nodes).length > 1;
+	const canPage = item && peersOf(item).length > 1;
 	$("prev").disabled = !canPage;
 	$("next").disabled = !canPage;
 
 	renderer.drawPortrait(item);
 	redrawFrame();
-	if (state.drawerOpen) {
-		renderDrawer();
-		if (state.drawerTab === "live") loadEvents(item);
-	}
+	if (state.drawerOpen) renderDrawer();
+	const showsEvents = state.drawerOpen && state.drawerTab === "live";
+	if (item && (showsEvents || (needsEventsForWhy(item) && !state.replay))) loadEvents(item);
+}
+
+function describeKind(item) {
+	if (!item) return "Cluster";
+	if (item.pods) return item.virtualGroup ? "Pending" : "Node";
+	return item.node ? item.ns : `${item.ns} · CronJob`;
+}
+
+// The items that previous and next step through.
+function peersOf(item) {
+	if (item.pods) return state.nodes;
+	return item.node ? state.pods : state.platelets;
 }
 
 function setDrawerOpen(open) {
@@ -515,13 +558,15 @@ function cacheKey(item) {
 
 function renderDrawer() {
 	const item = state.picked;
-	const logs = item?.node && state.drawerTab === "live" ? logReader.view(item, state.pods) : null;
+	const logs = item?.node && item.mode !== 4 && state.drawerTab === "live" ? logReader.view(item, state.pods) : null;
 	const contents = drawerContents({
 		tab: state.drawerTab,
 		item,
-		edges: getEdgesForPod(item),
-		podById: state.podById,
+		edges: edgesOf(item),
+		byId: state.byId,
+		pods: state.pods,
 		missing: state.snapshot?.missing || [],
+		why: whyOf(item),
 		moment: state.snapshot?.updatedAt,
 		events: item && state.eventsCache.get(cacheKey(item)),
 		logs,
@@ -556,7 +601,6 @@ function redrawLiveTab() {
 }
 
 async function loadEvents(item) {
-	if (!item) return;
 	const key = cacheKey(item);
 	const known = state.eventsCache.get(key);
 	if (known && Date.now() - known.askedAt < EVENTS_REFRESH_MS) return;
@@ -564,19 +608,13 @@ async function loadEvents(item) {
 
 	const entry = { askedAt: Date.now(), list: [], error: "" };
 	try {
-		const data = await getJSON("/api/events", {
-			source: state.mode,
-			context: state.activeContext[state.mode],
-			namespace: item.node ? item.ns : "",
-			kind: item.node ? "Pod" : "Node",
-			name: item.name,
-		});
+		const data = await getJSON("/api/events", { source: state.mode, context: state.activeContext[state.mode], ...eventSource(item) });
 		entry.list = data.events || [];
 	} catch (err) {
 		entry.error = err.message;
 	}
 	state.eventsCache.set(key, entry);
-	redrawLiveTab();
+	if (state.picked && cacheKey(state.picked) === key) renderInspector();
 }
 
 function readLog(pod, container, { isEarlier, fromStart = false }) {
@@ -643,11 +681,23 @@ function readSeenAt(contextId) {
 	}
 }
 
-function writeSeenAt(contextId, ms = Date.now()) {
-	if (!contextId) return;
+function writeSeenAt(contextId, ms) {
 	try {
 		localStorage.setItem(seenStorageKey(contextId), String(ms));
 	} catch {}
+}
+
+// Notes that somebody uses the page. After a long absence, the summary tells what happened since.
+function noteReader() {
+	const now = Date.now();
+	if (state.mode !== "live" || document.hidden || now - state.notedAt < SEEN_STEP_MS) return;
+	state.notedAt = now;
+	const contextId = state.activeContext.live;
+	const lastSeen = readSeenAt(contextId);
+	writeSeenAt(contextId, now);
+	if (!lastSeen || now - lastSeen < AWAY_MIN_MS) return;
+	state.awaySinceMs = lastSeen;
+	refreshTimelineView();
 }
 
 async function loadTimeline(contextId) {
@@ -719,7 +769,7 @@ function renderTimeline() {
 	patchChildren(
 		$("tl-marks"),
 		clusters.map((c, i) => {
-			const active = isReplaying && Math.abs(c.atMs - state.replay.atMs) <= 2000;
+			const active = isReplaying && Math.abs(c.atMs - replayedMs()) <= 2000;
 			const tick = button(`tl-mark ${c.kind}${active ? " active" : ""}`);
 			tick.style.left = `${c.x * 100}%`;
 			tick.dataset.index = String(i);
@@ -748,7 +798,7 @@ function renderTimeline() {
 	);
 
 	updateTimelinePlayButton();
-	$("tl-prev").disabled = !stepMark(state.timeline.marks, headMs, -1);
+	$("tl-prev").disabled = !stepMark(state.timeline.marks, isReplaying ? replayedMs() : headMs, -1);
 	$("tl-next").disabled = !isReplaying && !stepMark(state.timeline.marks, headMs, 1);
 
 	const speedBtn = $("tl-speed");
@@ -761,7 +811,7 @@ function renderTimeline() {
 	if (isReplaying) {
 		summaryBtn.hidden = true;
 		noteEl.hidden = false;
-		const when = formatMoment(state.replay.atMs, now);
+		const when = formatMoment(replayedMs(), now);
 		let text = `Replaying ${when}`;
 		if (state.replay.error) text = `${when} · ${state.replay.error}`;
 		else if (state.replay.mark) text = `${when} · ${state.replay.mark.label}`;
@@ -784,6 +834,9 @@ function renderTimeline() {
 		}
 	}
 }
+
+// A mark names the moment when something happened. The picture that shows it is from a little later.
+const replayedMs = () => state.replay.mark?.atMs ?? state.replay.atMs;
 
 function stopReplayTimer() {
 	if (state.replay?.timer) {
@@ -868,12 +921,12 @@ function exitReplay() {
 function jumpToMark(mark) {
 	if (!mark) return;
 	const label = mark.label || mark.text;
-	seekTo(mark.atMs, { mark: { ...mark, label }, focusId: mark.id || "" });
+	seekTo(mark.seenMs, { mark: { ...mark, label }, focusId: mark.id || "" });
 }
 
 function stepTimelineMark(direction) {
 	if (!state.timeline?.spans.length) return;
-	const current = state.replay ? state.replay.atMs : state.timeline.latest;
+	const current = state.replay ? replayedMs() : state.timeline.latest;
 	const found = stepMark(state.timeline.marks, current, direction);
 	if (found) {
 		if (state.replay?.playing) {
@@ -915,7 +968,7 @@ function toggleReplayPlay() {
 			exitReplay();
 			return;
 		}
-		const crossed = state.timeline.marks.find((m) => m.atMs > prev && m.atMs <= next);
+		const crossed = state.timeline.marks.find((m) => m.seenMs > prev && m.seenMs <= next);
 		seekTo(next, { mark: crossed ? { ...crossed, label: crossed.text } : null, focusId: crossed?.id || "" });
 	}, PLAYBACK_TICK_MS);
 	renderTimeline();
@@ -957,7 +1010,8 @@ function selectContext(mode, contextId) {
 		timelineRangeMs: null,
 		timelineMarkCount: -1,
 		timelineLoadedAt: 0,
-		awaySinceMs: mode === "live" ? readSeenAt(contextId) : 0,
+		awaySinceMs: 0,
+		notedAt: 0,
 		summaryMark: null,
 		replay: null,
 		picked: null,
@@ -970,6 +1024,7 @@ function selectContext(mode, contextId) {
 	renderTimeline();
 	link.open(`/api/stream?${new URLSearchParams({ source: mode, context: contextId })}`);
 	if (mode === "live" && state.records) loadTimeline(contextId);
+	noteReader();
 	showLink();
 }
 
@@ -986,9 +1041,10 @@ function showTooltip() {
 	if (!item) return;
 
 	let detail = `${item.podsReady} of ${item.podsTotal} pods ready`;
-	if (item.node) {
-		const links = getEdgesForPod(item).length;
-		detail = `${item.ns} / ${item.status}${links ? ` · ${links} ${links === 1 ? "link" : "links"}` : ""}`;
+	if (!item.pods) {
+		const links = edgesOf(item).length;
+		const note = item.note || (item.outdated ? "old version" : "");
+		detail = [`${item.ns} / ${item.status}`, note, links ? `${links} ${links === 1 ? "link" : "links"}` : ""].filter(Boolean).join(" · ");
 	} else if (item.trouble) {
 		detail += ` · ${item.trouble}`;
 	}
@@ -1038,7 +1094,7 @@ canvas.addEventListener("pointermove", (e) => {
 		return;
 	}
 	if (e.pointerType === "touch") return;
-	state.hover = renderer.hitTest(state.nodes, e.clientX, e.clientY);
+	state.hover = renderer.hitTest(state.nodes, state.platelets, e.clientX, e.clientY);
 	showTooltip();
 	if (!state.playing) redrawFrame();
 });
@@ -1081,12 +1137,12 @@ canvas.addEventListener("click", (e) => {
 		state.drag.moved = false;
 		return;
 	}
-	const hit = renderer.hitTest(state.nodes, e.clientX, e.clientY);
+	const hit = renderer.hitTest(state.nodes, state.platelets, e.clientX, e.clientY);
 	clearHover();
 	if (hit) select(hit);
 });
 canvas.addEventListener("dblclick", (e) => {
-	const hit = renderer.hitTest(state.nodes, e.clientX, e.clientY);
+	const hit = renderer.hitTest(state.nodes, state.platelets, e.clientX, e.clientY);
 	if (hit) {
 		select(hit);
 		setDrawerOpen(true);
@@ -1100,10 +1156,10 @@ drawerBody.addEventListener("click", (e) => {
 		pressLogControl(target);
 		return;
 	}
-	const pod = state.podById.get(target.dataset.select);
-	if (!pod) return;
-	select(pod);
-	if (target.dataset.focus) focusCameraOn(pod);
+	const item = state.byId.get(target.dataset.select);
+	if (!item) return;
+	select(item);
+	if (target.dataset.focus) focusCameraOn(item);
 });
 
 function pressLogControl(target) {
@@ -1126,15 +1182,8 @@ $("metrics").addEventListener("click", (e) => {
 
 $("zoom-pill").addEventListener("click", () => resetCamera(false));
 
-$("prev").addEventListener("click", () => {
-	if (!state.picked) return;
-	cycle(state.picked.node ? state.pods : state.nodes, -1);
-});
-
-$("next").addEventListener("click", () => {
-	if (!state.picked) return;
-	cycle(state.picked.node ? state.pods : state.nodes, 1);
-});
+$("prev").addEventListener("click", () => state.picked && cycle(peersOf(state.picked), -1));
+$("next").addEventListener("click", () => state.picked && cycle(peersOf(state.picked), 1));
 
 $("alerts").addEventListener("click", () => cycle(state.problems, 1));
 $("details-btn").addEventListener("click", toggleDrawer);
@@ -1300,6 +1349,7 @@ const SHORTCUTS = {
 	"=": () => zoomCenter(1.28),
 	"-": () => zoomCenter(1 / 1.28),
 	n: () => $("alerts").click(),
+	j: () => cycle(state.platelets, 1),
 	f: () => $("expand").click(),
 };
 
@@ -1313,14 +1363,21 @@ document.addEventListener("keydown", (e) => {
 	action();
 });
 
+// The field stands still while it is paused, out of date, or out of sight.
+function isMoving() {
+	return state.playing && !state.stale && !document.hidden;
+}
+
 function tick(ts) {
 	const camMoved = stepCamera();
 	if (camMoved && !document.hidden && state.nodes.length > 0) {
 		redrawFrame();
 	}
 	if (ts - state.lastFrame > 31) {
-		if (state.playing && !state.stale && !document.hidden && state.nodes.length > 0) {
-			state.clock += Math.min(0.08, (ts - state.lastFrame) / 1000);
+		if (isMoving() && state.nodes.length > 0) {
+			const seconds = Math.min(0.08, (ts - state.lastFrame) / 1000);
+			state.clock += seconds;
+			state.motion.step(state.nodes, seconds);
 			redrawFrame();
 		}
 		state.lastFrame = ts;
@@ -1329,7 +1386,7 @@ function tick(ts) {
 }
 
 new ResizeObserver(() => {
-	placeNodes();
+	placeCells();
 	clampCameraTarget();
 	redrawFrame();
 }).observe(canvas);
@@ -1338,19 +1395,9 @@ new ResizeObserver(() => {
 	if (state.mode === "live") renderTabs();
 }).observe($("tabs").parentElement);
 
-document.addEventListener("visibilitychange", () => {
-	if (state.mode !== "live") return;
-	const id = state.activeContext.live;
-	if (document.hidden) {
-		writeSeenAt(id);
-	} else {
-		const saved = readSeenAt(id);
-		if (saved && Date.now() - saved >= AWAY_MIN_MS) {
-			state.awaySinceMs = saved;
-			if (state.records) loadTimeline(id);
-		}
-	}
-});
+for (const sign of ["pointerdown", "pointermove", "wheel", "keydown", "visibilitychange"]) {
+	document.addEventListener(sign, noteReader, { passive: true });
+}
 
 async function bootstrap() {
 	updatePlayButton();
@@ -1376,9 +1423,6 @@ async function bootstrap() {
 		selectContext(initialMode, initialCtx);
 		requestAnimationFrame(tick);
 		setInterval(showLink, 1000);
-		setInterval(() => {
-			if (!document.hidden && state.mode === "live") writeSeenAt(state.activeContext.live);
-		}, 30_000);
 	} catch (err) {
 		showBanner(`Failed to initialize Culture: ${err.message}`);
 	}

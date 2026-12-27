@@ -44,8 +44,17 @@ type follower struct {
 	ingresses    mirror[kubeIngress]
 	volumeClaims mirror[kubePVC]
 	certificates mirror[kubeCert]
+	deployments  mirror[kubeWorkload]
+	replicaSets  mirror[kubeWorkload]
+	statefulSets mirror[kubeWorkload]
+	daemonSets   mirror[kubeWorkload]
+	jobs         mirror[kubeWorkload]
+	cronJobs     mirror[kubeCronJob]
 	nodeUsage    mirror[kubeNodeMetrics]
 	podUsage     mirror[kubePodMetrics]
+
+	absences absences
+	failures openFailures
 
 	mu      sync.Mutex
 	problem error
@@ -77,8 +86,16 @@ func (c *Client) Follow(ctx context.Context, cluster model.ContextInfo, poll tim
 		ingresses:    mirror[kubeIngress]{source: named("ingresses"), path: "/apis/networking.k8s.io/v1/ingresses"},
 		volumeClaims: mirror[kubePVC]{source: named("volume claims"), path: "/api/v1/persistentvolumeclaims"},
 		certificates: mirror[kubeCert]{source: named("certificates"), path: "/apis/cert-manager.io/v1/certificates"},
+		deployments:  mirror[kubeWorkload]{source: named("deployments"), path: "/apis/apps/v1/deployments"},
+		replicaSets:  mirror[kubeWorkload]{source: named("replica sets"), path: "/apis/apps/v1/replicasets"},
+		statefulSets: mirror[kubeWorkload]{source: named("stateful sets"), path: "/apis/apps/v1/statefulsets"},
+		daemonSets:   mirror[kubeWorkload]{source: named("daemon sets"), path: "/apis/apps/v1/daemonsets"},
+		jobs:         mirror[kubeWorkload]{source: named("jobs"), path: "/apis/batch/v1/jobs"},
+		cronJobs:     mirror[kubeCronJob]{source: named("scheduled jobs"), path: "/apis/batch/v1/cronjobs"},
 		nodeUsage:    mirror[kubeNodeMetrics]{source: named("node metrics"), path: "/apis/metrics.k8s.io/v1beta1/nodes"},
 		podUsage:     mirror[kubePodMetrics]{source: named("pod metrics"), path: "/apis/metrics.k8s.io/v1beta1/pods"},
+		absences:     absences{context: cluster.ID},
+		failures:     openFailures{},
 		changed:      make(chan struct{}, 1),
 		due:          make(chan struct{}, 1),
 	}
@@ -303,16 +320,29 @@ func (f *follower) look() (*model.ClusterSnapshot, error) {
 		ingresses:    f.ingresses.all(),
 		volumeClaims: f.volumeClaims.all(),
 		certificates: f.certificates.all(),
+		deployments:  f.deployments.all(),
+		replicaSets:  f.replicaSets.all(),
+		statefulSets: f.statefulSets.all(),
+		daemonSets:   f.daemonSets.all(),
+		jobs:         f.jobs.all(),
+		cronJobs:     f.cronJobs.all(),
 		nodeMetrics:  f.nodeUsage.all(),
 		podMetrics:   f.podUsage.all(),
 		missing:      missing,
 	}
 	objs.metricsReady = len(objs.nodeMetrics) > 0 || len(objs.podMetrics) > 0
-	return buildSnapshot(f.cluster.ID, f.cluster.Cluster, objs, time.Now().UTC()), nil
+	now := time.Now().UTC()
+	objs.pods = append(objs.pods, f.absences.find(objs, now)...)
+	snap := buildSnapshot(f.cluster.ID, f.cluster.Cluster, objs, now)
+	f.failures.keep(snap.CronJobs)
+	return snap, nil
 }
 
 func (f *follower) watchedKinds() []followable {
-	return []followable{&f.nodes, &f.pods, &f.services, &f.ingresses, &f.volumeClaims, &f.certificates}
+	return []followable{
+		&f.nodes, &f.pods, &f.services, &f.ingresses, &f.volumeClaims, &f.certificates,
+		&f.deployments, &f.replicaSets, &f.statefulSets, &f.daemonSets, &f.jobs, &f.cronJobs,
+	}
 }
 
 func (f *follower) kinds() []followable {

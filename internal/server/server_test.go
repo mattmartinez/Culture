@@ -428,6 +428,27 @@ func TestHubSharesOneFollowerAndRecordsForPlayback(t *testing.T) {
 	}
 }
 
+func TestNobodyJoinsAStoppedServer(t *testing.T) {
+	cluster := model.ContextInfo{ID: "default", Label: "default", Current: true}
+	live := &fakeLive{contexts: []model.ContextInfo{cluster}, initial: sampleSnapshot(time.Now().UTC(), "Ready", model.PodModeReady, 0)}
+	srv, stop := newTestServer(t, Config{Live: live, DefaultContext: cluster})
+	ask := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost"+path, nil))
+		return rec
+	}
+	if rec := ask("/api/snapshot?source=live&context=default"); rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/snapshot = %d %s", rec.Code, rec.Body)
+	}
+	stop()
+	srv.Wait()
+	for _, path := range []string{"/api/snapshot?source=live&context=default", "/api/stream?source=live&context=default"} {
+		if rec := ask(path); !strings.Contains(rec.Body.String(), errStopping.Error()) {
+			t.Errorf("GET %s after the end = %d %s, want %q", path, rec.Code, rec.Body, errStopping)
+		}
+	}
+}
+
 func TestRefusesUnknownHostsAndNames(t *testing.T) {
 	srv, _ := newTestServer(t, Config{Live: &fakeLive{}, Hosts: []string{"culture.lan"}})
 	cases := []struct {

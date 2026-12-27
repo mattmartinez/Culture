@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Draw each missing pod of a Deployment, StatefulSet, DaemonSet, or Job as an empty amber outline, count it as not ready, and tell why Kubernetes did not create it.
+- Draw a rollout as a cell that divides, so a normal deploy never looks like a failure.
+- Draw each CronJob as a platelet with the time of its last success, list its recent runs, and link it to the pod that runs now.
+- Record live clusters in the background, keep the last seven days by default, and play back any recorded moment from a timeline with marks for failures, restarts, rollouts, and outages.
+- Compare the log from before a restart with the log of a healthy run inside the browser through embedded `bloodtrail` WebAssembly.
+- Read each cluster once through one shared read-only `kubectl proxy` instead of several `kubectl` commands for every open tab.
+- Show nodes under pressure, pods that never get ready, and pods that shut down for what they are, and leave out evicted pods that others have replaced.
+- Find the gateway pod by its labels and image, and say so when a cluster stops answering.
+- Keep nodes and pods in their places across updates, and support pinch zoom.
+- Refuse requests for a host name that Culture does not know, and add `--allow-host` for more names.
+- Add the `--record-dir`, `--keep-days`, `--debug`, and `--version` flags.
+
 ## v0.1.0 (2026-12-23)
 
 - Build Culture as a single Go binary with zero external module dependencies and embedded Anton and OpenMono Kinky fonts.

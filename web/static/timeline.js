@@ -27,12 +27,14 @@ export function parseTimeline(raw, liveNowMs = 0) {
 	if (spans.length > 0 && liveNowMs > spans.at(-1).toMs && liveNowMs - spans.at(-1).toMs <= LIVE_GAP_MS) {
 		spans.at(-1).toMs = liveNowMs;
 	}
+	// The recording first shows an event at seenMs. It keeps finer times than a browser, so the full
+	// millisecond after its own time is the first one that is late enough.
 	const marks = (raw?.marks || [])
-		.map((m) => ({ ...m, atMs: Date.parse(m.at) }))
+		.map((m) => ({ ...m, atMs: Date.parse(m.at), seenMs: Date.parse(m.seenAt || m.at) + 1 }))
 		.filter((m) => Number.isFinite(m.atMs))
 		.sort((a, b) => a.atMs - b.atMs);
 	const earliest = spans[0]?.fromMs || 0;
-	const latest = Math.max(spans.at(-1)?.toMs || 0, marks.at(-1)?.atMs || 0);
+	const latest = Math.max(spans.at(-1)?.toMs || 0, ...marks.map((m) => m.seenMs));
 	return { spans, marks, earliest, latest };
 }
 
@@ -115,6 +117,7 @@ export function clusterMarks(marks, minGap = 0.008) {
 		return {
 			x: top.x,
 			atMs: top.atMs,
+			seenMs: top.seenMs,
 			kind: top.kind,
 			id: top.id || "",
 			marks: group,
@@ -195,17 +198,15 @@ export function summarizePeriod(timeline, { sinceMs = 0, nowMs = Date.now(), for
 	const parts = [];
 	if (byKind.contact.length) parts.push(plural(byKind.contact.length, "outage"));
 	if (byKind.node.length) parts.push(withNames(plural(byKind.node.length, "node warning"), byKind.node, "nodes"));
-	if (byKind.failure.length) parts.push(withNames(plural(byKind.failure.length, "failure"), byKind.failure, "pods"));
+	if (byKind.failure.length) parts.push(withNames(plural(byKind.failure.length, "failure"), byKind.failure, "workloads"));
 	if (byKind.restart.length) parts.push(summarizeRestarts(byKind.restart));
 	if (byKind.rollout.length) parts.push(withNames(plural(byKind.rollout.length, "rollout"), byKind.rollout, "workloads"));
 
-	const gaps = countGaps(timeline.spans, fromMs);
-	if (gaps > 0 && parts.length === 0) {
-		parts.push(plural(gaps, "recording gap"));
-	}
 	if (parts.length === 0 && byKind.other.length > 0) {
 		parts.push(plural(byKind.other.length, "change"));
 	}
+	const gaps = countGaps(timeline.spans, fromMs);
+	if (gaps > 0) parts.push(plural(gaps, "recording gap"));
 
 	const notable = parts.length > 0;
 	const summary = notable ? parts.join(", ") : "quiet";
@@ -234,8 +235,7 @@ function plural(n, word) {
 }
 
 function countGaps(spans, fromMs) {
-	const relevant = spans.filter((s) => s.toMs >= fromMs);
-	return Math.max(0, relevant.length - 1);
+	return spans.slice(1).filter((s) => s.fromMs > fromMs).length;
 }
 
 function pickJumpMark(marks) {

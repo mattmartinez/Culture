@@ -28,6 +28,8 @@ var readablePaths = []string{
 	`^/api/v1/(nodes|pods|services|persistentvolumeclaims|events)$`,
 	`^/api/v1/namespaces/[^/]+/events$`,
 	`^/api/v1/namespaces/[^/]+/pods/[^/]+/log$`,
+	`^/apis/apps/v1/(deployments|replicasets|statefulsets|daemonsets)$`,
+	`^/apis/batch/v1/(jobs|cronjobs)$`,
 	`^/apis/networking\.k8s\.io/v1/ingresses$`,
 	`^/apis/cert-manager\.io/v1/certificates$`,
 	`^/apis/metrics\.k8s\.io/v1beta1/(nodes|pods)$`,

@@ -24,18 +24,20 @@ const (
 
 // frame is one line of a recording. The first one describes the whole cluster and the others what changed since.
 type frame struct {
-	Format  int                        `json:"format,omitempty"` // Only in the first frame.
-	At      time.Time                  `json:"at"`
-	Cluster json.RawMessage            `json:"cluster,omitempty"` // A snapshot without its nodes and veins.
-	Nodes   map[string]json.RawMessage `json:"nodes,omitempty"`   // null for a node that left.
-	Pods    map[string]json.RawMessage `json:"pods,omitempty"`    // null for a pod that left.
-	Edges   json.RawMessage            `json:"edges,omitempty"`
-	Usage   map[string]usage           `json:"usage,omitzero"` // Once a minute, and only what changed.
-	Past    map[string]history.Series  `json:"past,omitempty"` // Only in the first frame.
+	Format  int             `json:"format,omitempty"` // Only in the first frame.
+	At      time.Time       `json:"at"`
+	Cluster json.RawMessage `json:"cluster,omitempty"` // A snapshot without the parts below.
+	Edges   json.RawMessage `json:"edges,omitempty"`
+	// These hold null for what left.
+	Nodes    map[string]json.RawMessage `json:"nodes,omitempty"`
+	Pods     map[string]json.RawMessage `json:"pods,omitempty"`
+	CronJobs map[string]json.RawMessage `json:"cronJobs,omitempty"`
+	Usage    map[string]usage           `json:"usage,omitzero"` // Once a minute, and only what changed.
+	Past     map[string]history.Series  `json:"past,omitempty"` // Only in the first frame.
 }
 
 func (f frame) isEmpty() bool {
-	return f.Cluster == nil && f.Edges == nil && len(f.Nodes) == 0 && len(f.Pods) == 0 && f.Usage == nil
+	return f.Cluster == nil && f.Edges == nil && len(f.Nodes) == 0 && len(f.Pods) == 0 && len(f.CronJobs) == 0 && f.Usage == nil
 }
 
 // usage holds millicores and bytes.

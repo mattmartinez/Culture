@@ -147,6 +147,7 @@ func attachTopology(snap *model.ClusterSnapshot, records []podRecord, objs clust
 		p := rec.pod
 		lower := strings.ToLower(p.Name)
 		switch {
+		case p.Mode == model.PodModeMissing:
 		case isGateway(rec.raw):
 			gateways = append(gateways, p)
 		case p.NS == "metallb-system" && strings.Contains(lower, "speaker"):
@@ -261,6 +262,9 @@ func attachTopology(snap *model.ClusterSnapshot, records []podRecord, objs clust
 	}
 
 	for _, rec := range records {
+		if rec.pod.Mode == model.PodModeMissing {
+			continue
+		}
 		for _, c := range rec.raw.Spec.Containers {
 			for _, env := range c.Env {
 				for _, ref := range servicesIn(env.Value, rec.pod.NS) {
@@ -268,6 +272,14 @@ func attachTopology(snap *model.ClusterSnapshot, records []podRecord, objs clust
 						addEdge(rec.pod.ID, target.ID, "service", ref.name)
 					}
 				}
+			}
+		}
+	}
+
+	for _, cj := range objs.cronJobs {
+		for _, rec := range records {
+			if rec.pod.OwnerKind == "CronJob" && rec.pod.NS == cj.Metadata.Namespace && rec.pod.OwnerName == cj.Metadata.Name {
+				addEdge(cronJobID(cj), rec.pod.ID, "run", cj.Spec.Schedule)
 			}
 		}
 	}
@@ -351,7 +363,7 @@ var (
 // isGateway reports a pod that serves Ingresses. A name match is not enough,
 // because K3s names its svclb and helm-install pods after Traefik too.
 func isGateway(p kubePod) bool {
-	if kind, _ := resolveOwner(p); kind == "Job" {
+	if p.lineage.kind == "Job" || p.lineage.kind == "CronJob" {
 		return false
 	}
 	for _, key := range []string{"app.kubernetes.io/name", "app", "k8s-app"} {

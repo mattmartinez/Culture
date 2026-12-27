@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// PodMode matches Culture's four visual health states.
+// PodMode matches Culture's five visual health states.
 type PodMode int
 
 const (
@@ -15,6 +15,7 @@ const (
 	PodModeStarting    PodMode = 1
 	PodModeFailing     PodMode = 2
 	PodModeTerminating PodMode = 3
+	PodModeMissing     PodMode = 4 // Its workload wants this pod, and it does not exist.
 )
 
 // ContextInfo describes a selectable cluster context.
@@ -85,14 +86,23 @@ type CertRef struct {
 }
 
 // TopologyEdge connects two related pods with a verified cluster relationship.
+// A run edge starts at a scheduled job and ends at its pod.
 type TopologyEdge struct {
 	FromPodID string `json:"fromPodId"`
 	ToPodID   string `json:"toPodId"`
-	Kind      string `json:"kind"` // ingress, loadbalancer, tls, storage, service, sibling
+	Kind      string `json:"kind"` // ingress, loadbalancer, tls, storage, service, sibling, run
 	Label     string `json:"label"`
 }
 
-// PodInfo represents one active pod rendered inside a node membrane.
+// Absence tells why a pod that should exist does not.
+type Absence struct {
+	Reason      string    `json:"reason,omitempty"` // Only a ReplicaSet and a Job state it. The others tell it in events.
+	Since       time.Time `json:"since,omitzero"`   // Known only together with a reason.
+	CreatorKind string    `json:"creatorKind"`      // The object that should create the pod.
+	CreatorName string    `json:"creatorName"`
+}
+
+// PodInfo represents one active or missing pod rendered inside a node membrane.
 type PodInfo struct {
 	ID              string          `json:"id"`
 	Name            string          `json:"name"`
@@ -114,7 +124,10 @@ type PodInfo struct {
 	PodIP           string          `json:"podIp,omitempty"`
 	OwnerKind       string          `json:"ownerKind,omitempty"`
 	OwnerName       string          `json:"ownerName,omitempty"`
+	Wanted          int             `json:"wanted,omitempty"`   // How many copies the owner should have.
 	Revision        string          `json:"revision,omitempty"` // Changes when the owner gets a new version.
+	Outdated        bool            `json:"outdated,omitempty"` // The owner has a newer version than this pod.
+	Absence         *Absence        `json:"absence,omitempty"`  // Set for a missing pod.
 	QoSClass        string          `json:"qosClass,omitempty"`
 	ReadyContainers int             `json:"readyContainers"`
 	ContainerCount  int             `json:"containerCount"`
@@ -156,6 +169,32 @@ type NodeInfo struct {
 	Pods           []PodInfo `json:"pods"`
 }
 
+// CronJobInfo describes a scheduled job. The pod of a run appears on its node like any other.
+type CronJobInfo struct {
+	ID            string    `json:"id"`
+	Name          string    `json:"name"`
+	NS            string    `json:"ns"`
+	Schedule      string    `json:"schedule"`
+	TimeZone      string    `json:"timeZone,omitempty"` // Empty for the time zone of the cluster.
+	Status        string    `json:"status"`
+	Failing       bool      `json:"failing,omitempty"` // The newest finished run failed, or a run can't start.
+	Running       bool      `json:"running,omitempty"`
+	Suspended     bool      `json:"suspended,omitempty"`
+	CreatedAt     time.Time `json:"createdAt,omitzero"`
+	LastRunAt     time.Time `json:"lastRunAt,omitzero"`
+	LastSuccessAt time.Time `json:"lastSuccessAt,omitzero"`
+	Runs          []JobRun  `json:"runs,omitempty"` // The newest ones that Kubernetes still knows, newest first.
+}
+
+// JobRun is one run of a scheduled job.
+type JobRun struct {
+	Name      string    `json:"name"`
+	Status    string    `json:"status"` // Running, Succeeded, or why it failed
+	Failed    bool      `json:"failed,omitempty"`
+	StartedAt time.Time `json:"startedAt,omitzero"`
+	EndedAt   time.Time `json:"endedAt,omitzero"`
+}
+
 // MissingSource names a resource that Culture could not read, and why.
 type MissingSource struct {
 	Source string `json:"source"`
@@ -163,7 +202,7 @@ type MissingSource struct {
 }
 
 // ClusterSnapshot is the complete state of one cluster at a point in time.
-// Its pod counts leave out terminating pods.
+// Its pod counts leave out terminating pods and include missing ones.
 type ClusterSnapshot struct {
 	Source        string          `json:"source"` // "live" or "simulation"
 	ContextID     string          `json:"contextId"`
@@ -178,6 +217,7 @@ type ClusterSnapshot struct {
 	UpdatedAt     time.Time       `json:"updatedAt"`
 	MarkCount     int             `json:"markCount,omitempty"` // Grows with every new mark in the recording.
 	Nodes         []NodeInfo      `json:"nodes"`
+	CronJobs      []CronJobInfo   `json:"cronJobs,omitempty"`
 	Edges         []TopologyEdge  `json:"edges,omitempty"`
 }
 
@@ -195,6 +235,7 @@ func (s *ClusterSnapshot) Sort() {
 		}
 		return cmp.Or(cmp.Compare(b.PodsTotal, a.PodsTotal), cmp.Compare(a.Name, b.Name))
 	})
+	slices.SortFunc(s.CronJobs, func(a, b CronJobInfo) int { return cmp.Or(cmp.Compare(a.NS, b.NS), cmp.Compare(a.Name, b.Name)) })
 }
 
 // Percent returns nil when either number is unknown.
@@ -253,11 +294,12 @@ type BootstrapPayload struct {
 
 // Mark is one notable moment in the recording of a cluster.
 type Mark struct {
-	At   time.Time `json:"at"`
-	Kind string    `json:"kind"`         // One of the Mark constants.
-	ID   string    `json:"id,omitempty"` // The pod or node to select.
-	Name string    `json:"name,omitempty"`
-	Text string    `json:"text"`
+	At     time.Time `json:"at"`
+	SeenAt time.Time `json:"seenAt,omitzero"` // When the recording first shows it, if that is later.
+	Kind   string    `json:"kind"`            // One of the Mark constants.
+	ID     string    `json:"id,omitempty"`    // The pod, node, or scheduled job to select.
+	Name   string    `json:"name,omitempty"`
+	Text   string    `json:"text"`
 }
 
 const (

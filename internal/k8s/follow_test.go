@@ -390,3 +390,38 @@ func TestLogsAndEventsGoThroughTheProxy(t *testing.T) {
 		t.Errorf("asked %q, %v", cluster.asked, err)
 	}
 }
+
+func TestFollowReadsWorkloads(t *testing.T) {
+	const (
+		replicaSets = "/apis/apps/v1/replicasets"
+		cronJobs    = "/apis/batch/v1/cronjobs"
+	)
+	cron := func(version, status string) string {
+		return `{"metadata":{"name":"backup","namespace":"d","uid":"c1","resourceVersion":"` + version + `"},"status":{"lastScheduleTime":"2026-12-24T08:00:00Z"` + status + `}}`
+	}
+	copyOf := func(name, version string) string {
+		return strings.Replace(podJSON(name, version), `"namespace":"d"`, `"namespace":"d","ownerReferences":[{"kind":"ReplicaSet","name":"web-1"}]`, 1)
+	}
+	cluster := newFakeCluster(t)
+	cluster.set(func() {
+		cluster.watches[replicaSets], cluster.watches[cronJobs] = make(chan string), make(chan string)
+		cluster.objects[replicaSets] = []string{`{"metadata":{"name":"web-1","namespace":"d","resourceVersion":"3"},"spec":{"replicas":2}}`}
+		cluster.objects[cronJobs] = []string{cron("4", "")}
+		cluster.objects["/api/v1/pods"] = []string{copyOf("web-1-a", "1")}
+	})
+	f := follow(t, cluster.URL, true)
+	first := f.waitFor(t, "a missing copy", hasPods("web-1,web-1-a"))
+	if first.snap.NotReadyCount != 1 || !first.snap.CronJobs[0].Failing {
+		t.Errorf("%d not ready, scheduled jobs %+v", first.snap.NotReadyCount, first.snap.CronJobs)
+	}
+
+	cluster.watches["/api/v1/pods"] <- `{"type":"ADDED","object":` + copyOf("web-1-b", "101") + `}`
+	f.waitFor(t, "both copies", hasPods("web-1-a,web-1-b"))
+
+	cluster.watches[cronJobs] <- `{"type":"MODIFIED","object":` + cron("102", `,"active":[{"name":"backup-2"}]`) + `}`
+	f.waitFor(t, "a run that does not hide the failure", func(u update) bool {
+		return u.snap != nil && u.snap.CronJobs[0].Running && u.snap.CronJobs[0].Failing
+	})
+	cluster.watches[cronJobs] <- `{"type":"MODIFIED","object":` + cron("103", `,"lastSuccessfulTime":"2026-12-24T08:00:09Z"`) + `}`
+	f.waitFor(t, "a success", func(u update) bool { return u.snap != nil && !u.snap.CronJobs[0].Failing })
+}

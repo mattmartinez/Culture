@@ -104,6 +104,9 @@ func TestReplayGivesBackWhatHappened(t *testing.T) {
 			}
 		}
 		snap := snapshot(at, append([]model.PodInfo(nil), pods...)...)
+		for j := range i / 20 % 4 {
+			snap.CronJobs = append(snap.CronJobs, model.CronJobInfo{ID: fmt.Sprint("cron-", j), Name: fmt.Sprint("cron-", j), Status: "Succeeded", LastSuccessAt: at.Truncate(time.Minute)})
+		}
 		snap.Edges = []model.TopologyEdge{{FromPodID: pods[0].ID, ToPodID: pods[1].ID, Kind: "service", Label: "x"}}
 		usage.Record(snap)
 		r.Add(snap, usage.Series)
@@ -265,70 +268,135 @@ func TestMarks(t *testing.T) {
 	}
 	owned := func(kind, name, revision string, created time.Duration) func(*model.PodInfo) {
 		return func(p *model.PodInfo) {
-			p.OwnerKind, p.OwnerName, p.Revision, p.CreatedAt = kind, name, revision, start.Add(created)
+			p.ShortName, p.OwnerKind, p.OwnerName, p.Revision, p.CreatedAt = name, kind, name, revision, start.Add(created)
 		}
 	}
 	failing := mode(model.PodModeFailing, "CrashLoopBackOff")
+	missing := func(status, reason string) func(*model.PodInfo) {
+		return func(p *model.PodInfo) {
+			p.Mode, p.Status, p.CreatedAt, p.Absence = model.PodModeMissing, status, time.Time{}, &model.Absence{Reason: reason}
+		}
+	}
+	web := func(name string, change ...func(*model.PodInfo)) model.PodInfo {
+		return pod(name, append([]func(*model.PodInfo){owned("Deployment", "web", "v1", -time.Hour)}, change...)...)
+	}
+	run := func(name string, change ...func(*model.PodInfo)) model.PodInfo {
+		return pod(name, append([]func(*model.PodInfo){owned("CronJob", "backup", "", 0)}, change...)...)
+	}
+	cron := func(status string, isFailing bool) []model.CronJobInfo {
+		return []model.CronJobInfo{{ID: "cron", Name: "backup", NS: "d", Status: status, Failing: isFailing, Suspended: status == "Suspended"}}
+	}
 	type step struct {
 		at   time.Duration
 		pods []model.PodInfo
+		jobs []model.CronJobInfo
 	}
 	cases := []struct {
 		name  string
 		steps []step
 		want  []string
 	}{
-		{"nothing changed", []step{{0, []model.PodInfo{pod("a-1", failing)}}, {time.Minute, []model.PodInfo{pod("a-1", failing)}}}, nil},
+		{"nothing changed", []step{{at: 0, pods: []model.PodInfo{pod("a-1", failing)}}, {at: time.Minute, pods: []model.PodInfo{pod("a-1", failing)}}}, nil},
 		{"a restart has the time that Kubernetes gives", []step{
-			{0, []model.PodInfo{pod("a-1")}},
-			{time.Minute, []model.PodInfo{pod("a-1", restarted(1, 20*time.Second, "OOMKilled"))}},
-		}, []string{"20s restart a restarted, OOMKilled"}},
+			{at: 0, pods: []model.PodInfo{pod("a-1")}},
+			{at: time.Minute, pods: []model.PodInfo{pod("a-1", restarted(1, 20*time.Second, "OOMKilled"))}},
+		}, []string{"20s seen 1m0s restart a restarted, OOMKilled"}},
 		{"several restarts between two looks", []step{
-			{0, []model.PodInfo{pod("a-1", restarted(2, -time.Hour, "Exit 1"))}},
-			{time.Hour, []model.PodInfo{pod("a-1", restarted(5, 40*time.Minute, "Exit 1"))}},
-		}, []string{"40m0s restart a restarted 3 times, Exit 1"}},
+			{at: 0, pods: []model.PodInfo{pod("a-1", restarted(2, -time.Hour, "Exit 1"))}},
+			{at: time.Hour, pods: []model.PodInfo{pod("a-1", restarted(5, 40*time.Minute, "Exit 1"))}},
+		}, []string{"40m0s seen 1h0m0s restart a restarted 3 times, Exit 1"}},
 		{"a crash loop is one failure", []step{
-			{0, []model.PodInfo{pod("a-1")}},
-			{time.Minute, []model.PodInfo{pod("a-1", failing)}},
-			{2 * time.Minute, []model.PodInfo{pod("a-1")}},
-			{3 * time.Minute, []model.PodInfo{pod("a-1", failing)}},
-			{4 * time.Minute, []model.PodInfo{pod("a-1")}},
-			{10 * time.Minute, []model.PodInfo{pod("a-1")}},
+			{at: 0, pods: []model.PodInfo{pod("a-1")}},
+			{at: time.Minute, pods: []model.PodInfo{pod("a-1", failing)}},
+			{at: 2 * time.Minute, pods: []model.PodInfo{pod("a-1")}},
+			{at: 3 * time.Minute, pods: []model.PodInfo{pod("a-1", failing)}},
+			{at: 4 * time.Minute, pods: []model.PodInfo{pod("a-1")}},
+			{at: 10 * time.Minute, pods: []model.PodInfo{pod("a-1")}},
 		}, []string{"1m0s failure a is failing, CrashLoopBackOff", "4m0s other a is ready again"}},
 		{"a rollout is one mark", []step{
-			{0, []model.PodInfo{pod("web-1", owned("Deployment", "web", "v1", -time.Hour)), pod("web-2", owned("Deployment", "web", "v1", -time.Hour))}},
-			{time.Minute, []model.PodInfo{pod("web-1", owned("Deployment", "web", "v1", -time.Hour)), pod("web-3", owned("Deployment", "web", "v2", 30*time.Second))}},
-			{2 * time.Minute, []model.PodInfo{pod("web-3", owned("Deployment", "web", "v2", 30*time.Second)), pod("web-4", owned("Deployment", "web", "v2", 70*time.Second))}},
-		}, []string{"30s rollout web got a new version"}},
+			{at: 0, pods: []model.PodInfo{pod("web-1", owned("Deployment", "web", "v1", -time.Hour)), pod("web-2", owned("Deployment", "web", "v1", -time.Hour))}},
+			{at: time.Minute, pods: []model.PodInfo{pod("web-1", owned("Deployment", "web", "v1", -time.Hour)), pod("web-3", owned("Deployment", "web", "v2", 30*time.Second))}},
+			{at: 2 * time.Minute, pods: []model.PodInfo{pod("web-3", owned("Deployment", "web", "v2", 30*time.Second)), pod("web-4", owned("Deployment", "web", "v2", 70*time.Second))}},
+		}, []string{"30s seen 1m0s rollout web got a new version"}},
 		{"a rollout that stops the old pods first", []step{
-			{0, []model.PodInfo{pod("web-1", owned("Deployment", "web", "v1", -time.Hour))}},
-			{10 * time.Second, nil},
-			{30 * time.Second, []model.PodInfo{pod("web-2", owned("Deployment", "web", "v2", 25*time.Second))}},
-		}, []string{"25s rollout web got a new version"}},
+			{at: 0, pods: []model.PodInfo{pod("web-1", owned("Deployment", "web", "v1", -time.Hour))}},
+			{at: 10 * time.Second},
+			{at: 30 * time.Second, pods: []model.PodInfo{pod("web-2", owned("Deployment", "web", "v2", 25*time.Second))}},
+		}, []string{"25s seen 30s rollout web got a new version"}},
 		{"a moved pod is not a rollout", []step{
-			{0, []model.PodInfo{pod("web-1", owned("Deployment", "web", "v1", -time.Hour))}},
-			{time.Minute, []model.PodInfo{pod("web-2", owned("Deployment", "web", "v1", 30*time.Second))}},
+			{at: 0, pods: []model.PodInfo{pod("web-1", owned("Deployment", "web", "v1", -time.Hour))}},
+			{at: time.Minute, pods: []model.PodInfo{pod("web-2", owned("Deployment", "web", "v1", 30*time.Second))}},
 		}, nil},
 		{"a workload comes and goes", []step{
-			{0, []model.PodInfo{pod("a-1")}},
-			{time.Minute, []model.PodInfo{pod("a-1"), pod("web-1", owned("Deployment", "web", "v1", 50*time.Second))}},
-			{2 * time.Minute, []model.PodInfo{pod("a-1")}},
-			{4 * time.Minute, []model.PodInfo{pod("a-1")}},
-		}, []string{"50s other web appeared", "1m0s other web has no pods left"}},
+			{at: 0, pods: []model.PodInfo{pod("a-1")}},
+			{at: time.Minute, pods: []model.PodInfo{pod("a-1"), pod("web-1", owned("Deployment", "web", "v1", 50*time.Second))}},
+			{at: 2 * time.Minute, pods: []model.PodInfo{pod("a-1")}},
+			{at: 4 * time.Minute, pods: []model.PodInfo{pod("a-1")}},
+		}, []string{"50s seen 1m0s other web appeared", "2m0s other web has no pods left"}},
 		{"jobs come and go without marks, but not when they fail", []step{
-			{0, []model.PodInfo{pod("a-1")}},
-			{time.Minute, []model.PodInfo{pod("a-1"), pod("backup-1", owned("Job", "backup-1", "", time.Minute))}},
-			{2 * time.Minute, []model.PodInfo{pod("a-1"), pod("backup-2", owned("Job", "backup-2", "", time.Minute), mode(model.PodModeFailing, "Exit 2"))}},
-			{9 * time.Minute, []model.PodInfo{pod("a-1")}},
-		}, []string{"2m0s failure backup is failing, Exit 2"}},
+			{at: 0, pods: []model.PodInfo{pod("a-1")}},
+			{at: time.Minute, pods: []model.PodInfo{pod("a-1"), pod("backup-1", owned("Job", "backup-1", "", time.Minute))}},
+			{at: 2 * time.Minute, pods: []model.PodInfo{pod("a-1"), pod("backup-2", owned("Job", "backup-2", "", time.Minute), mode(model.PodModeFailing, "Exit 2"))}},
+			{at: 9 * time.Minute, pods: []model.PodInfo{pod("a-1")}},
+		}, []string{"2m0s failure backup-2 is failing, Exit 2"}},
+		{"every attempt of a job is the same failure", []step{
+			{at: 0},
+			{at: time.Minute, pods: []model.PodInfo{pod("sync-a", owned("Job", "sync", "", 0), failing)}},
+			{at: 2 * time.Minute, pods: []model.PodInfo{pod("sync-a", owned("Job", "sync", "", 0), failing), pod("sync-b", owned("Job", "sync", "", 0), failing)}},
+			{at: 3 * time.Minute, pods: []model.PodInfo{pod("sync", owned("Job", "sync", "", 0), missing("DeadlineExceeded", "Job ran too long"))}},
+		}, []string{"1m0s failure sync is failing, CrashLoopBackOff"}},
+		{"a failed job without a pod", []step{
+			{at: 0},
+			{at: time.Minute, pods: []model.PodInfo{pod("sync", owned("Job", "sync", "", 0), missing("DeadlineExceeded", "Job ran too long"))}},
+		}, []string{"1m0s failure sync is failing, DeadlineExceeded"}},
+		{"two pods are missing for a while", []step{
+			{at: 0, pods: []model.PodInfo{web("web-1")}},
+			{at: time.Minute, pods: []model.PodInfo{web("web-1"), web("web", missing("Missing", "exceeded quota")), web("web-", missing("Missing", "exceeded quota"))}},
+			{at: 2 * time.Minute, pods: []model.PodInfo{web("web-1"), web("web", missing("Missing", ""))}},
+			{at: 3 * time.Minute, pods: []model.PodInfo{web("web-1"), web("web-2")}},
+			{at: 9 * time.Minute, pods: []model.PodInfo{web("web-1"), web("web-2")}},
+		}, []string{"1m0s failure web is missing 2 pods, exceeded quota", "3m0s other web has all its pods again"}},
+		{"a workload whose pods are all missing has not left", []step{
+			{at: 0, pods: []model.PodInfo{web("web-1")}},
+			{at: time.Minute, pods: []model.PodInfo{web("web", missing("Missing", ""))}},
+			{at: 9 * time.Minute, pods: []model.PodInfo{web("web", missing("Missing", ""))}},
+			{at: 10 * time.Minute, pods: []model.PodInfo{web("web-2", owned("Deployment", "web", "v2", 9*time.Minute+30*time.Second))}},
+		}, []string{"1m0s failure web is missing a pod", "9m30s seen 10m0s rollout web got a new version"}},
+		{"a new workload that gets no pod has not appeared", []step{
+			{at: 0},
+			{at: time.Minute, pods: []model.PodInfo{web("web", missing("Missing", ""))}},
+		}, []string{"1m0s failure web is missing a pod"}},
+		{"a scheduled job is one failure until it works", []step{
+			{at: 0, jobs: cron("Succeeded", false)},
+			{at: 5 * time.Minute, pods: []model.PodInfo{run("run-a", failing)}, jobs: cron("Exit 2", true)},
+			{at: 6 * time.Minute, jobs: cron("Exit 2", true)},
+			{at: 10 * time.Minute, pods: []model.PodInfo{run("run-b", mode(model.PodModeReady, "Ready"))}, jobs: cron("Exit 2", true)},
+			{at: 11 * time.Minute, pods: []model.PodInfo{run("run-b", failing)}, jobs: cron("Exit 3", true)},
+			{at: 15 * time.Minute, pods: []model.PodInfo{run("run-c", mode(model.PodModeStarting, "Pending"))}, jobs: cron("Exit 3", true)},
+			{at: 16 * time.Minute, jobs: cron("Succeeded", false)},
+			{at: 20 * time.Minute, pods: []model.PodInfo{run("run-d", mode(model.PodModeStarting, "Pending"))}, jobs: cron("Running", false)},
+			{at: 21 * time.Minute, jobs: cron("Succeeded", false)},
+		}, []string{"5m0s failure backup is failing, CrashLoopBackOff", "16m0s other backup works again"}},
+		{"a scheduled job that is paused did not recover", []step{
+			{at: 0, jobs: cron("Succeeded", false)},
+			{at: time.Minute, jobs: cron("Exit 2", true)},
+			{at: 2 * time.Minute, pods: []model.PodInfo{run("run-a")}, jobs: cron("Suspended", false)},
+			{at: 9 * time.Minute, pods: []model.PodInfo{run("run-a")}, jobs: cron("Suspended", false)},
+		}, []string{"1m0s failure backup is failing, Exit 2"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			o := newObserver()
 			var got []string
 			for _, s := range tc.steps {
-				for _, m := range o.observe(snapshot(start.Add(s.at), s.pods...)) {
-					got = append(got, fmt.Sprintf("%s %s %s", m.At.Sub(start), m.Kind, m.Text))
+				snap := snapshot(start.Add(s.at), s.pods...)
+				snap.CronJobs = s.jobs
+				for _, m := range o.observe(snap) {
+					when := m.At.Sub(start).String()
+					if !m.SeenAt.IsZero() {
+						when += " seen " + m.SeenAt.Sub(start).String()
+					}
+					got = append(got, fmt.Sprintf("%s %s %s", when, m.Kind, m.Text))
 				}
 			}
 			if !reflect.DeepEqual(got, tc.want) {

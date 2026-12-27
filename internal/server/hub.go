@@ -22,6 +22,8 @@ const (
 	recordRetry = time.Minute
 )
 
+var errStopping = errors.New("Culture is shutting down")
+
 // hub reads each cluster once and shares the updates with every open tab and with the recording.
 type hub struct {
 	ctx     context.Context
@@ -84,18 +86,21 @@ func (h *hub) open(cluster model.ContextInfo) *room {
 }
 
 // join gives a tab the newest state right away and every later one as it comes. A slow tab skips some.
-func (h *hub) join(cluster model.ContextInfo) (updates <-chan []byte, leave func()) {
-	for {
-		r := h.open(cluster)
-		if updates, leave, ok := r.join(); ok {
-			return updates, leave
+func (h *hub) join(cluster model.ContextInfo) (updates <-chan []byte, leave func(), err error) {
+	for h.ctx.Err() == nil {
+		if updates, leave, ok := h.open(cluster).join(); ok {
+			return updates, leave, nil
 		}
 	}
+	return nil, nil, errStopping
 }
 
 // newest waits for the first answer of a cluster that nobody follows yet.
 func (h *hub) newest(ctx context.Context, cluster model.ContextInfo) (json.RawMessage, error) {
-	updates, leave := h.join(cluster)
+	updates, leave, err := h.join(cluster)
+	if err != nil {
+		return nil, err
+	}
 	defer leave()
 	select {
 	case <-ctx.Done():

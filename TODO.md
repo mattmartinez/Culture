@@ -1,15 +1,6 @@
 # To do
 
-Items 1 to 3 (the health fixes, restart log comparison, and background recording with playback) are implemented. Items 4, 5, 6, and the live values in 8 build on the shared collector from item 3.
-
-## 4. Show workloads, rollouts, and jobs
-
-Culture reads pods only, so a deployment with no pods is invisible.
-
-- [ ] Read Deployments, ReplicaSets, StatefulSets, DaemonSets, Jobs, and CronJobs through the shared collector.
-- [ ] Draw each missing copy as an empty amber outline where the cell belongs, and count it as not ready.
-- [ ] Draw a rollout as cell division. The new cell forms as the old one fades.
-- [ ] Draw each CronJob as a small platelet with the time of its last success.
+Items 1 to 4 (the health fixes, restart log comparison, background recording with playback, and workloads with rollouts and scheduled jobs) are implemented. Items 5, 6, and the live values in 8 build on the shared collector from item 3.
 
 ## 5. Show real traffic in the veins
 
@@ -59,4 +50,4 @@ Traffic between two pods needs an agent in the cluster. Do not add one.
 - [ ] Add `culture snapshot --json` so scripts and agents read the same cluster state the page shows.
 - [ ] Add a `?` help overlay that lists every keyboard shortcut.
 - [ ] Refresh the images in `docs/` to show the updated layout, restart log comparison, and playback timeline.
-- [ ] Verify Safari, Firefox, a real phone, and a live cluster with multiple nodes.
+- [ ] Verify Safari, Firefox, and a real phone.

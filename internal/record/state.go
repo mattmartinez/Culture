@@ -10,13 +10,13 @@ import (
 
 // state is a cluster cut into parts that change on their own. Usage changes all the time, so it stays apart.
 type state struct {
-	cluster, edges string
-	nodes, pods    map[string]string
-	usage          map[string]usage
+	cluster, edges        string
+	nodes, pods, cronJobs map[string]string
+	usage                 map[string]usage
 }
 
 func emptyState() state {
-	return state{nodes: map[string]string{}, pods: map[string]string{}, usage: map[string]usage{}}
+	return state{nodes: map[string]string{}, pods: map[string]string{}, cronJobs: map[string]string{}, usage: map[string]usage{}}
 }
 
 func cut(snap *model.ClusterSnapshot) (state, error) {
@@ -31,8 +31,11 @@ func cut(snap *model.ClusterSnapshot) (state, error) {
 	}
 
 	head := *snap
-	head.Nodes, head.Edges, head.UpdatedAt, head.MarkCount = nil, nil, time.Time{}, 0
+	head.Nodes, head.CronJobs, head.Edges, head.UpdatedAt, head.MarkCount = nil, nil, nil, time.Time{}, 0
 	s.cluster, s.edges = encode(head), encode(snap.Edges)
+	for _, job := range snap.CronJobs {
+		s.cronJobs[job.ID] = encode(job)
+	}
 	for _, n := range snap.Nodes {
 		for _, p := range n.Pods {
 			s.usage[p.ID] = usage{p.CPUMilli, p.MemBytes}
@@ -56,7 +59,7 @@ func (s state) since(old state, withUsage bool) frame {
 	if s.edges != old.edges {
 		f.Edges = json.RawMessage(s.edges)
 	}
-	f.Nodes, f.Pods = changed(old.nodes, s.nodes), changed(old.pods, s.pods)
+	f.Nodes, f.Pods, f.CronJobs = changed(old.nodes, s.nodes), changed(old.pods, s.pods), changed(old.cronJobs, s.cronJobs)
 	if !withUsage {
 		return f
 	}
@@ -99,6 +102,7 @@ func (s *state) apply(f frame) {
 	}
 	replace(s.nodes, f.Nodes)
 	replace(s.pods, f.Pods)
+	replace(s.cronJobs, f.CronJobs)
 	for id, now := range f.Usage {
 		s.usage[id] = now
 	}
@@ -143,6 +147,13 @@ func (s state) join(at time.Time) (*model.ClusterSnapshot, error) {
 		n.CPUPercent, n.MemPercent = model.Percent(n.UsedCPUMilli, n.AllocCPUMilli), model.Percent(n.UsedMemBytes, n.AllocMemBytes)
 		n.Pods = append([]model.PodInfo{}, podsOn[n.Name]...)
 		snap.Nodes = append(snap.Nodes, n)
+	}
+	for _, part := range s.cronJobs {
+		var job model.CronJobInfo
+		if err := json.Unmarshal([]byte(part), &job); err != nil {
+			return nil, fmt.Errorf("read a recorded scheduled job: %w", err)
+		}
+		snap.CronJobs = append(snap.CronJobs, job)
 	}
 	snap.Sort()
 	return &snap, nil

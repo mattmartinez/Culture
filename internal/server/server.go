@@ -347,8 +347,7 @@ func (s *Server) follow(r *http.Request) (updates <-chan []byte, leave func(), e
 		if err != nil {
 			return nil, nil, err
 		}
-		updates, leave = s.hub.join(cluster)
-		return updates, leave, nil
+		return s.hub.join(cluster)
 	}
 	snap, err := sim.Snapshot(r.URL.Query().Get("context"))
 	if err != nil {

@@ -100,18 +100,49 @@ export function hashUnit(str, salt = 0) {
 
 // The font size of node labels, in pixels, for one canvas size.
 export const labelFont = (width, height) => max(10.2, min(20, width * 0.012, height * 0.038));
+// The font size of the small labels at pods and scheduled jobs, in pixels.
+export const microFont = (width, zoom) => max(9, min(14, width * 0.0085 * max(1, min(1.32, 0.92 + zoom * 0.14))));
 // The canvas starts behind the line of counts, so labels keep this many font sizes of distance from its top.
 export const LABEL_TOP = 0.8;
 
-// Keeps every node and pod where it was, so an update moves only what changed.
+const MONO_WIDTH = 0.605; // Every letter is this wide, as a share of the font size.
+const PLATELET_R = 9;
+// A platelet label has two lines, the name and the time of the last success.
+export const PLATELET_NAME = 16;
+const PLATELET_NOTE = 10;
+const KEPT_ARRANGEMENTS = 20;
+
+// How close the two cells of a rollout stay, as a share of their radii.
+const PAIR_DISTANCE = 0.96;
+const LARGEST_POD = 0.41; // Three of this size fit into a node.
+
+const ownerOf = (p) => (p.ownerName ? `${p.ns}/${p.ownerKind}/${p.ownerName}` : "");
+const bornAt = (p) => Date.parse(p.createdAt) || 0;
+
+// Keeps every node, pod, and scheduled job where it was, so an update moves only what changed.
 export class Places {
 	#slots = new Map();
 	#spots = new Map();
+	#floats = new Map(); // the places of the scheduled jobs, by the size of the field
 	#packed = new Map();
 	#packedFor = "";
+	#look = 0;
+
+	// Playback moves a copy, so the live arrangement comes back unchanged.
+	copy() {
+		const twin = new Places();
+		twin.#slots = new Map(this.#slots);
+		twin.#spots = new Map([...this.#spots].map(([key, spot]) => [key, { ...spot }]));
+		twin.#floats = new Map([...this.#floats].map(([key, floats]) => [key, new Map(floats)]));
+		twin.#packed = new Map(this.#packed);
+		twin.#packedFor = this.#packedFor;
+		twin.#look = this.#look;
+		return twin;
+	}
 
 	// Gives each node a slot and each pod a spot. New nodes fill the slots that other nodes left.
-	settle(nodes, groupByNamespace) {
+	settle(nodes, groupByNamespace, isRewind = false) {
+		this.#look++;
 		const taken = new Set();
 		const claim = (node, slot) => {
 			taken.add(slot);
@@ -130,12 +161,12 @@ export class Places {
 			while (taken.has(free)) free++;
 			claim(node, free);
 		}
-		for (const node of nodes) this.#settlePods(node, groupByNamespace);
+		for (const node of nodes) this.#settlePods(node, groupByNamespace, isRewind);
 		this.#forget(nodes);
 	}
 
-	// Sets the screen position of every node and label for one canvas size.
-	layoutNodes(nodes, width, height, small) {
+	// Sets the screen position of every node, label, and platelet for one canvas size.
+	layout(nodes, platelets, width, height, small) {
 		const vw = small ? 500 : 1000;
 		const vh = 500;
 		const scale = min(width / vw, height / vh);
@@ -168,31 +199,144 @@ export class Places {
 			it.node.tx = ox + it.label.x * scale;
 			it.node.ty = oy + it.label.y * scale;
 		}
+
+		this.#float(platelets, items, canvas, small, microFont(width, 1) / scale);
+		for (const job of platelets) {
+			job.x = ox + job.x * scale;
+			job.y = oy + job.y * scale;
+			job.r = max(6, PLATELET_R * scale);
+		}
 	}
 
-	#settlePods(node, groupByNamespace) {
-		const spotKey = (p) => `${node.id}|${p.id}`;
-		const grouped = groupByNamespace && node.pods.length > 2;
-		sizePods(node.pods, grouped);
+	#settlePods(node, groupByNamespace, isRewind) {
+		const { pods } = node;
+		const grouped = groupByNamespace && pods.length > 2;
+		const spots = new Map(pods.map((p) => [p, this.#spots.get(`${node.id}|${p.id}`)]));
+		pairUp(pods, spots, isRewind);
+		sizePods(pods, grouped);
 
-		const known = node.pods.filter((p) => this.#spots.has(spotKey(p)));
-		if (known.length === 0) {
-			if (grouped) scatterByNamespace(node.pods);
-			else scatter(node.pods, node.slot);
-		} else {
-			for (const p of known) [p.x, p.y] = this.#spots.get(spotKey(p));
-			const settled = [...known];
-			for (const p of node.pods) {
-				if (settled.includes(p)) continue;
-				[p.x, p.y] = roomiestSpot(p, settled);
-				settled.push(p);
-			}
-			separate(node.pods);
+		const settled = this.#bringBack(node, spots);
+		if (settled.length === 0) {
+			settled.push(...pods.filter((p) => !p.mother));
+			if (grouped) scatterByNamespace(settled);
+			else scatter(settled, node.slot);
+			if (settled.length === pods.length) return this.#remember(node);
 		}
+		const newcomers = pods.filter((p) => !settled.includes(p));
+		for (const p of [...newcomers.filter((p) => !p.mother), ...newcomers.filter((p) => p.mother)]) {
+			[p.x, p.y] = p.mother ? spotBeside(p.mother, p, settled) : this.#inherit(node, p, settled) || roomiestSpot(p, settled);
+			settled.push(p);
+		}
+		separate(pods);
+		this.#remember(node);
+	}
+
+	// Puts pods back where they were. Once the old pod of a rollout is gone, the new one moves to its place.
+	// Playback can bring back a pod whose place another one has now. The one that was there last keeps it.
+	#bringBack(node, spots) {
+		const present = new Set(node.pods.map((p) => p.id));
+		const known = node.pods.filter((p) => spots.get(p));
+		known.sort((a, b) => spots.get(b).look - spots.get(a).look || !!a.mother - !!b.mother);
+		const settled = [];
+		for (const p of known) {
+			const { motherId } = spots.get(p);
+			const old = motherId && !present.has(motherId) && this.#spots.get(`${node.id}|${motherId}`);
+			const { x, y } = old || spots.get(p);
+			if ((p.mother && !settled.includes(p.mother)) || !isFree(x, y, settled)) continue;
+			[p.x, p.y] = [x, y];
+			if (old) old.isTaken = true;
+			settled.push(p);
+		}
+		return settled;
+	}
+
+	// Finds the place of a pod that left and did the same work, so a workload stays where the reader knows it.
+	#inherit(node, p, settled) {
+		const owner = ownerOf(p);
+		if (!owner) return null;
+		const present = new Set(node.pods.map((other) => other.id));
+		const left = [...this.#spots.values()].filter((s) => s.nodeId === node.id && s.owner === owner && !s.isTaken && !present.has(s.id) && isFree(s.x, s.y, settled));
+		const old = left.findLast((s) => s.name === p.name) || left.at(-1);
+		if (!old) return null;
+		old.isTaken = true;
+		return [old.x, old.y];
+	}
+
+	#remember(node) {
 		for (const p of node.pods) {
-			this.#spots.delete(spotKey(p));
-			this.#spots.set(spotKey(p), [p.x, p.y]);
+			const key = `${node.id}|${p.id}`;
+			this.#spots.delete(key); // The latest ones come last.
+			this.#spots.set(key, { id: p.id, nodeId: node.id, name: p.name, owner: ownerOf(p), x: p.x, y: p.y, motherId: p.mother?.id, look: this.#look });
 		}
+	}
+
+	// Lets each scheduled job float outside the cells, as close to the bottom of the field as there is room.
+	// The ones that already have a place come first, so a new job pushes none of them away.
+	#float(platelets, items, canvas, small, font) {
+		const floats = this.#floatsFor(canvas, small);
+		const taken = new Map(); // boxes by job
+		const sizeOf = (job, hasLabel) => {
+			if (!hasLabel) return { w: PLATELET_R * 2, h: PLATELET_R * 2 };
+			const letters = max(min(job.name.length, PLATELET_NAME), PLATELET_NOTE);
+			return { w: letters * MONO_WIDTH * font, h: PLATELET_R * 2 + 6 + 2.4 * font };
+		};
+		const boxAt = ([x, y], { w, h }) => ({ x, y: y + h / 2 - PLATELET_R, w, h });
+		const isOpen = (box) => staysInside(box, canvas) && items.every((it) => isClear(it, box));
+		const isTaken = (box, job) => {
+			for (const [other, b] of taken) {
+				if (other !== job && overlap(b, box, 8, 6) > 0) return true;
+			}
+			return false;
+		};
+		const put = (job, spot, hasLabel) => {
+			floats.set(job.id, { spot, hasLabel });
+			taken.set(job, boxAt(spot, sizeOf(job, hasLabel)));
+			Object.assign(job, { x: spot[0], y: spot[1], hasLabel });
+		};
+		const fits = (job, spot, hasLabel) => {
+			const box = boxAt(spot, sizeOf(job, hasLabel));
+			return isOpen(box) && !isTaken(box, job);
+		};
+
+		const newcomers = [];
+		for (const job of platelets) {
+			const known = floats.get(job.id);
+			if (known && fits(job, known.spot, known.hasLabel)) put(job, known.spot, known.hasLabel);
+			else newcomers.push(job);
+		}
+		for (const job of taken.keys()) {
+			const spot = [job.x, job.y];
+			if (!job.hasLabel && fits(job, spot, true)) put(job, spot, true);
+		}
+		if (newcomers.length === 0) return;
+
+		const places = placesFromTheBottom(canvas);
+		const open = new Map(); // by the width of the box, the best place last
+		const find = (job, hasLabel) => {
+			const size = sizeOf(job, hasLabel);
+			if (!open.has(size.w)) open.set(size.w, places.filter((spot) => isOpen(boxAt(spot, size))).reverse());
+			const left = open.get(size.w);
+			// A place that is taken stays taken, so no later job has to look at it again.
+			while (left.length > 0 && isTaken(boxAt(left.at(-1), size))) left.pop();
+			return left.at(-1);
+		};
+		const bottom = [(canvas.left + canvas.right) / 2, canvas.bottom - PLATELET_R];
+		for (const job of newcomers.sort((a, b) => !!b.failing - !!a.failing)) {
+			const labeled = find(job, true);
+			put(job, labeled || find(job, false) || bottom, !!labeled);
+		}
+	}
+
+	// Opening the details makes the field smaller, and closing them must bring the old arrangement back.
+	// A new size starts from the latest arrangement, and only jobs without a visible name look for a better place.
+	#floatsFor(canvas, small) {
+		const key = [small, Math.round(canvas.right), Math.round(canvas.bottom)].join("|");
+		const latest = [...this.#floats].findLast(([other]) => other.startsWith(`${small}|`))?.[1] || new Map();
+		const floats = this.#floats.get(key) || new Map([...latest].filter(([, place]) => place.hasLabel));
+		this.#floats.delete(key);
+		this.#floats.set(key, floats);
+		if (this.#floats.size > KEPT_ARRANGEMENTS) this.#floats.delete(this.#floats.keys().next().value);
+		return floats;
 	}
 
 	// Pods that left keep their spot for a while, because playback can bring them back.
@@ -287,10 +431,9 @@ function fitToField(items, vw, vh, small) {
 	}));
 }
 
-// The label font gives every letter the same width, so the text alone tells how large a label is.
 function labelSize(node, font) {
 	const text = node.trouble ? `${node.name} ${node.trouble}` : node.name;
-	return { w: (text.length * 0.605 + 1.6) * font, h: 1.82 * font };
+	return { w: (text.length * MONO_WIDTH + 1.6) * font, h: 1.82 * font };
 }
 
 // The curated label positions suit a tall canvas. In a short one the labels grow into each other.
@@ -314,6 +457,24 @@ function overlap(a, b, gapX = 0, gapY = 0) {
 	const x = (a.w + b.w) / 2 + gapX - Math.abs(a.x - b.x);
 	const y = (a.h + b.h) / 2 + gapY - Math.abs(a.y - b.y);
 	return x > 0 && y > 0 ? x * y : 0;
+}
+
+function staysInside(box, canvas) {
+	return box.x - box.w / 2 >= canvas.left + 6 && box.x + box.w / 2 <= canvas.right - 6 && box.y - box.h / 2 >= canvas.top + 24 && box.y + box.h / 2 <= canvas.bottom - 4;
+}
+
+function isClear(item, box) {
+	return distanceToBox(item.x, item.y, box) > item.r * 1.05 + 4 && overlap(box, item.label, 6, 4) === 0;
+}
+
+function placesFromTheBottom(canvas) {
+	const places = [];
+	for (let x = canvas.left + 12; x < canvas.right; x += 12) {
+		for (let y = canvas.top + 12; y < canvas.bottom; y += 8) places.push([x, y]);
+	}
+	const middle = (canvas.left + canvas.right) / 2;
+	const distance = ([x, y]) => hypot((x - middle) * 0.6, canvas.bottom - y);
+	return places.sort((a, b) => distance(a) - distance(b));
 }
 
 const LABEL_ANGLES = [-PI / 2, PI / 2, -PI / 3, (-2 * PI) / 3, PI / 3, (2 * PI) / 3, 0, PI, -PI / 6, (-5 * PI) / 6, PI / 6, (5 * PI) / 6];
@@ -372,16 +533,56 @@ function roomiestCell(items, vw, vh) {
 	return { ...best, r: max(18, best.r - 22) };
 }
 
-// More memory makes a larger disc. A pod that needs attention is larger still.
+// Pairs each new pod with an old one of the same workload on this node, so a rollout looks like a cell
+// that divides. Pods that were on the field together keep the partner they had, or none. Going back in
+// time can still make them partners.
+function pairUp(pods, spots, isRewind) {
+	const old = pods.filter((p) => ownerOf(p) && (p.outdated || p.mode === 3));
+	for (const p of pods) Object.assign(p, { mother: null, daughter: null });
+	const pair = (mother, p) => {
+		p.mother = mother;
+		mother.daughter = p;
+	};
+	const wereTogether = (a, b) => !isRewind && spots.get(a) && spots.get(a).look === spots.get(b)?.look;
+	const young = pods.filter((p) => !old.includes(p) && p.mode !== 4).sort((a, b) => bornAt(b) - bornAt(a));
+	for (const p of young) {
+		const mother = old.find((o) => o.id === spots.get(p)?.motherId);
+		if (mother) pair(mother, p);
+	}
+	for (const p of young) {
+		if (p.mother) continue;
+		const mother = old.find((o) => !o.daughter && replaces(p, o) && !wereTogether(o, p));
+		if (!mother) continue;
+		pair(mother, p);
+		// Playback went back to a moment before the new pod took over the place.
+		if (!spots.get(mother)) spots.set(mother, spots.get(p));
+		spots.delete(p);
+	}
+}
+
+// While a new pod starts or fails, its old one waits. Once it is ready, the old one shuts down.
+function replaces(p, old) {
+	if (ownerOf(p) !== ownerOf(old) || bornAt(old) > bornAt(p)) return false;
+	return p.mode === 1 || (old.outdated && (p.mode === 2 || old.mode === 3));
+}
+
+// More memory makes a larger disc, and a missing pod gets the size of a copy that runs. A pod that needs
+// attention stands out from the others, but a new version that starts beside the old one is a normal rollout.
 function sizePods(pods, grouped) {
 	const used = pods.map((p) => p.memBytes).filter((v) => v > 0);
 	const low = min(...used);
 	const high = max(...used);
 	const [base, spread, alert] = grouped ? [0.4, 0.34, 1.24] : [0.42, 0.37, 1.26];
+	const shareOf = (p) => (p.memBytes != null && high > low ? (p.memBytes - low) / (high - low) : p.vr);
+	const needsAttention = (p) => p.mode === 1 || p.mode === 2 || p.mode === 4;
+	const hasOthers = !pods.every(needsAttention);
 	for (const p of pods) {
-		const share = p.memBytes != null && high > low ? (p.memBytes - low) / (high - low) : p.vr;
-		const needsAttention = p.mode === 1 || p.mode === 2;
-		p.r = ((base + spread * share) / sqrt(max(pods.length, 3))) * (needsAttention ? alert : 1);
+		const share = shareOf((p.mode === 4 && pods.find((other) => other.mode === 0 && ownerOf(other) === ownerOf(p))) || p);
+		const r = ((base + spread * share) / sqrt(max(pods.length, 3))) * (hasOthers && needsAttention(p) ? alert : 1);
+		p.r = min(r, LARGEST_POD);
+	}
+	for (const p of pods) {
+		if (p.mother && p.mode === 1) p.r = p.mother.r * 0.8;
 	}
 }
 
@@ -432,8 +633,14 @@ function scatterByNamespace(pods) {
 	}
 }
 
+const isFree = (x, y, settled) => settled.every((p) => hypot(p.x - x, p.y - y) > p.r);
+
+const isPair = (a, b) => a.mother === b || b.mother === a;
+
+// Pushes neighbors apart and holds the two cells of a rollout together.
 function separate(pods) {
-	for (let iter = 0; iter < 60; iter++) pushApart(pods, 0.45, 0.88, () => 0.03);
+	const gap = (a, b) => (isPair(a, b) ? (PAIR_DISTANCE - 1) * (a.r + b.r) : 0.03);
+	for (let iter = 0; iter < 60; iter++) pushApart(pods, 0.45, 0.88, gap);
 }
 
 function pushApart(pods, strength, rim, gap) {
@@ -445,7 +652,7 @@ function pushApart(pods, strength, rim, gap) {
 			const dy = a.y - b.y;
 			const d = hypot(dx, dy) || 0.01;
 			const over = a.r + b.r + gap(a, b) - d;
-			if (over <= 0) continue;
+			if (over <= 0 && !isPair(a, b)) continue;
 			const f = (over * strength) / d;
 			a.x += dx * f;
 			a.y += dy * f;
@@ -459,6 +666,26 @@ function pushApart(pods, strength, rim, gap) {
 			a.y *= lim / d;
 		}
 	}
+}
+
+// Finds the side of the old cell with the most room for the new one.
+function spotBeside(mother, p, settled) {
+	const reach = (mother.r + p.r) * PAIR_DISTANCE;
+	let best = null;
+	let bestClear = -Infinity;
+	for (let i = 0; i < 24; i++) {
+		const x = mother.x + reach * cos((i / 24) * TAU);
+		const y = mother.y + reach * sin((i / 24) * TAU);
+		let clear = 0.88 - p.r - hypot(x, y);
+		for (const q of settled) {
+			if (q !== mother) clear = min(clear, hypot(q.x - x, q.y - y) - q.r - p.r);
+		}
+		if (clear > bestClear) {
+			bestClear = clear;
+			best = [x, y];
+		}
+	}
+	return best;
 }
 
 // Picks a free spot for a new pod and leans toward the pods of its own namespace.

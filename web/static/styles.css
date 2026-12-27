@@ -287,6 +287,15 @@ nav button[aria-pressed="true"] {
 	cursor: default;
 }
 
+/* A normal start is no warning. */
+#app #alerts.calm {
+	color: var(--ivory);
+}
+
+#alerts.calm svg {
+	display: none;
+}
+
 #view {
 	position: relative;
 	flex: 1;
@@ -730,6 +739,20 @@ footer {
 	box-shadow: 0 0 7px #f96810a0;
 }
 
+.key i.missing {
+	border: 1.5px solid var(--orange);
+	background: radial-gradient(#140709 22%, #ffad50b0 28% 40%, #140709 46%);
+	box-shadow: none;
+}
+
+.key i.job {
+	width: 0.95em;
+	border: 1px solid #ecd3d3;
+	border-radius: 62% 38% 55% 45% / 44% 58% 42% 56%;
+	background: radial-gradient(#f4dedd 10%, #c39da2 48%, #5f3a44);
+	box-shadow: none;
+}
+
 .key i.edge-cue {
 	border: 1.5px solid #ff9a8a;
 	background: #2b070e;
@@ -815,6 +838,10 @@ footer {
 	gap: 1em 1.6em;
 }
 
+.drawer-body > .drawer-section + div {
+	margin-top: 1em;
+}
+
 .drawer-section h3 {
 	margin: 0 0 0.55em;
 	font-size: 0.78em;
@@ -855,7 +882,7 @@ footer {
 	font-size: 0.92em;
 }
 
-.vein-item:hover {
+button.vein-item:hover {
 	border-color: #c2394a;
 	background: #240c14;
 	color: var(--ivory);
@@ -881,6 +908,8 @@ footer {
 .vein-dot.storage { background: #d44058; }
 .vein-dot.service { background: #e87886; }
 .vein-dot.sibling { background: #b56975; }
+.vein-dot.run { background: #dcc0c2; }
+.vein-dot.failed { background: var(--orange); }
 
 .vein-name {
 	color: var(--ivory);
@@ -1054,6 +1083,10 @@ a.chip:hover {
 	flex-direction: column;
 	gap: 0.36em;
 	margin-bottom: 0.9em;
+}
+
+.event-list:last-child {
+	margin-bottom: 0;
 }
 
 .event-row {
@@ -1232,9 +1265,22 @@ a.chip:hover {
 
 #metrics div {
 	display: flex;
+	flex: none;
 	flex-direction: column;
 	gap: 0.55em;
 	white-space: nowrap;
+}
+
+/* Only the longest value gives way when there is little room. */
+#metrics .longest {
+	flex: 0 1 auto;
+	min-width: 0;
+}
+
+#metrics .longest b {
+	max-width: 30ch;
+	overflow: hidden;
+	text-overflow: ellipsis;
 }
 
 #metrics small {
@@ -1430,11 +1476,6 @@ a.chip:hover {
 	}
 	#path {
 		margin-bottom: 0.36em;
-	}
-	#kind {
-		max-width: 42%;
-		overflow: hidden;
-		text-overflow: ellipsis;
 	}
 }
 

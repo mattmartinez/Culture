@@ -27,27 +27,57 @@ type kubeObject struct {
 		CreationTimestamp string            `json:"creationTimestamp"`
 		DeletionTimestamp string            `json:"deletionTimestamp"`
 		Labels            map[string]string `json:"labels"`
-		OwnerReferences   []struct {
-			Kind string `json:"kind"`
-			Name string `json:"name"`
-		} `json:"ownerReferences"`
+		Annotations       struct {
+			Revision           string `json:"deployment.kubernetes.io/revision"`
+			TemplateGeneration string `json:"deprecated.daemonset.template.generation"`
+		} `json:"annotations"`
+		OwnerReferences []kubeOwner `json:"ownerReferences"`
 	} `json:"metadata"`
+}
+
+type kubeOwner struct {
+	Kind string `json:"kind"`
+	Name string `json:"name"`
 }
 
 func (o kubeObject) key() string     { return o.Metadata.Namespace + "/" + o.Metadata.Name }
 func (o kubeObject) version() string { return o.Metadata.ResourceVersion }
 
+// creator names the object that created this one, such as "ReplicaSet/shop/web-7d4b9c".
+func (o kubeObject) creator() string {
+	if len(o.Metadata.OwnerReferences) == 0 {
+		return ""
+	}
+	ref := o.Metadata.OwnerReferences[0]
+	return ref.Kind + "/" + o.Metadata.Namespace + "/" + ref.Name
+}
+
 type kubeCondition struct {
 	Type               string `json:"type"`
 	Status             string `json:"status"`
 	Reason             string `json:"reason"`
+	Message            string `json:"message"`
 	LastTransitionTime string `json:"lastTransitionTime"`
+}
+
+type kubeTaint struct {
+	Key    string `json:"key"`
+	Value  string `json:"value"`
+	Effect string `json:"effect"`
+}
+
+type kubeToleration struct {
+	Key      string `json:"key"`
+	Operator string `json:"operator"`
+	Value    string `json:"value"`
+	Effect   string `json:"effect"`
 }
 
 type kubeNode struct {
 	kubeObject
 	Spec struct {
-		Unschedulable bool `json:"unschedulable"`
+		Unschedulable bool        `json:"unschedulable"`
+		Taints        []kubeTaint `json:"taints"`
 	} `json:"spec"`
 	Status struct {
 		Allocatable map[string]string `json:"allocatable"`
@@ -59,28 +89,32 @@ type kubeNode struct {
 	} `json:"status"`
 }
 
+type kubePodSpec struct {
+	NodeName       string            `json:"nodeName"`
+	NodeSelector   map[string]string `json:"nodeSelector"`
+	Tolerations    []kubeToleration  `json:"tolerations"`
+	InitContainers []kubeContainer   `json:"initContainers"`
+	Containers     []kubeContainer   `json:"containers"`
+	Volumes        []struct {
+		Name                  string `json:"name"`
+		PersistentVolumeClaim *struct {
+			ClaimName string `json:"claimName"`
+		} `json:"persistentVolumeClaim,omitempty"`
+		ConfigMap *struct {
+			Name string `json:"name"`
+		} `json:"configMap,omitempty"`
+		Secret *struct {
+			SecretName string `json:"secretName"`
+		} `json:"secret,omitempty"`
+		HostPath *struct {
+			Path string `json:"path"`
+		} `json:"hostPath,omitempty"`
+	} `json:"volumes"`
+}
+
 type kubePod struct {
 	kubeObject
-	Spec struct {
-		NodeName       string          `json:"nodeName"`
-		InitContainers []kubeContainer `json:"initContainers"`
-		Containers     []kubeContainer `json:"containers"`
-		Volumes        []struct {
-			Name                  string `json:"name"`
-			PersistentVolumeClaim *struct {
-				ClaimName string `json:"claimName"`
-			} `json:"persistentVolumeClaim,omitempty"`
-			ConfigMap *struct {
-				Name string `json:"name"`
-			} `json:"configMap,omitempty"`
-			Secret *struct {
-				SecretName string `json:"secretName"`
-			} `json:"secret,omitempty"`
-			HostPath *struct {
-				Path string `json:"path"`
-			} `json:"hostPath,omitempty"`
-		} `json:"volumes"`
-	} `json:"spec"`
+	Spec   kubePodSpec `json:"spec"`
 	Status struct {
 		Phase                 string                `json:"phase"`
 		Reason                string                `json:"reason"`
@@ -90,6 +124,9 @@ type kubePod struct {
 		InitContainerStatuses []kubeContainerStatus `json:"initContainerStatuses"`
 		ContainerStatuses     []kubeContainerStatus `json:"containerStatuses"`
 	} `json:"status"`
+
+	lineage lineage
+	absence *absence // Set for a pod that does not exist.
 }
 
 type kubeContainer struct {
@@ -165,10 +202,20 @@ type clusterObjects struct {
 	ingresses    []kubeIngress
 	volumeClaims []kubePVC
 	certificates []kubeCert
+	deployments  []kubeWorkload
+	replicaSets  []kubeWorkload
+	statefulSets []kubeWorkload
+	daemonSets   []kubeWorkload
+	jobs         []kubeWorkload
+	cronJobs     []kubeCronJob
 	nodeMetrics  []kubeNodeMetrics
 	podMetrics   []kubePodMetrics
 	metricsReady bool
 	missing      []model.MissingSource
+}
+
+func (o clusterObjects) isUnread(source string) bool {
+	return slices.ContainsFunc(o.missing, func(m model.MissingSource) bool { return m.Source == source })
 }
 
 type usage struct {
@@ -217,6 +264,7 @@ func buildSnapshot(contextID, clusterName string, objs clusterObjects, now time.
 		MetricsReady: objs.metricsReady,
 		Missing:      objs.missing,
 		UpdatedAt:    now,
+		CronJobs:     describeCronJobs(objs, now),
 	}
 
 	nodesByName := make(map[string]*model.NodeInfo, len(objs.nodes))
@@ -233,7 +281,11 @@ func buildSnapshot(contextID, clusterName string, objs clusterObjects, now time.
 		addNode(describeNode(kn, nodeUsage[kn.Metadata.Name]))
 	}
 
-	replaced := replacedPods(objs.pods, now)
+	owners := findLineages(objs)
+	for i := range objs.pods {
+		objs.pods[i].lineage = owners.of(objs.pods[i])
+	}
+	replaced := replacedPods(objs, now)
 	addressed := addressedServices(objs.services)
 	rawByID := make(map[string]kubePod, len(objs.pods))
 	for _, kp := range objs.pods {
@@ -250,10 +302,10 @@ func buildSnapshot(contextID, clusterName string, objs clusterObjects, now time.
 			node = addNode(&model.NodeInfo{ID: "node:" + pod.NodeName, Name: pod.NodeName, Status: "NotReady"})
 			snap.NodeCount++
 		}
-		if pod.CPURequestMilli != nil {
+		if pod.CPURequestMilli != nil && pod.Absence == nil {
 			node.ReqCPUMilli += *pod.CPURequestMilli
 		}
-		if pod.MemRequestBytes != nil {
+		if pod.MemRequestBytes != nil && pod.Absence == nil {
 			node.ReqMemBytes += *pod.MemRequestBytes
 		}
 		switch pod.Mode {
@@ -328,7 +380,12 @@ func describePod(kp kubePod, used usage, now time.Time) model.PodInfo {
 	health := classifyPod(kp, now)
 	containers, requests, limits := parseContainers(kp)
 	vols, hasStorage := parseVolumes(kp)
-	ownerKind, ownerName := resolveOwner(kp)
+	owner := kp.lineage
+	name := firstNonEmpty(kp.Metadata.Name, owner.name)
+	var missing *model.Absence
+	if kp.absence != nil {
+		missing = &kp.absence.Absence
+	}
 	readyCount, count := 0, 0
 	for _, c := range containers {
 		if c.Setup {
@@ -341,8 +398,8 @@ func describePod(kp kubePod, used usage, now time.Time) model.PodInfo {
 	}
 	return model.PodInfo{
 		ID:              podID(kp),
-		Name:            kp.Metadata.Name,
-		ShortName:       deriveShortName(kp.Metadata.Name, ownerKind, ownerName),
+		Name:            name,
+		ShortName:       deriveShortName(name, owner.kind, owner.name),
 		NS:              kp.Metadata.Namespace,
 		NodeName:        firstNonEmpty(kp.Spec.NodeName, "unscheduled"),
 		Mode:            health.mode,
@@ -358,9 +415,12 @@ func describePod(kp kubePod, used usage, now time.Time) model.PodInfo {
 		LastRestartAt:   health.lastRestartAt,
 		CreatedAt:       parseTime(kp.Metadata.CreationTimestamp),
 		PodIP:           kp.Status.PodIP,
-		OwnerKind:       ownerKind,
-		OwnerName:       ownerName,
+		OwnerKind:       owner.kind,
+		OwnerName:       owner.name,
+		Wanted:          owner.wanted,
 		Revision:        firstNonEmpty(kp.Metadata.Labels["pod-template-hash"], kp.Metadata.Labels["controller-revision-hash"]),
+		Outdated:        owner.isOutdated(kp),
+		Absence:         missing,
 		QoSClass:        kp.Status.QOSClass,
 		ReadyContainers: readyCount,
 		ContainerCount:  count,
@@ -407,12 +467,16 @@ func parseContainers(kp kubePod) (containers []model.ContainerInfo, requests, li
 			startedAt = parseTime(cs.State.Running.StartedAt)
 		}
 		lastRun, earlierRun := describeRuns(cs)
+		state := containerState(cs)
+		if kp.absence != nil {
+			state = "Missing"
+		}
 		containers = append(containers, model.ContainerInfo{
 			Name:            c.Name,
 			Image:           c.Image,
 			Setup:           isSetup[c.Name],
 			Ready:           cs.Ready,
-			State:           containerState(cs),
+			State:           state,
 			Restarts:        cs.RestartCount,
 			StartedAt:       startedAt,
 			LastRun:         lastRun,
@@ -468,23 +532,6 @@ func parseVolumes(kp kubePod) ([]model.VolumeRef, bool) {
 	return vols, hasStorage
 }
 
-func resolveOwner(kp kubePod) (string, string) {
-	if len(kp.Metadata.OwnerReferences) == 0 {
-		return "", ""
-	}
-	ref := kp.Metadata.OwnerReferences[0]
-	if ref.Kind == "ReplicaSet" {
-		// Standard Deployment ReplicaSet names end with a 6-10 char pod-template-hash.
-		if idx := strings.LastIndex(ref.Name, "-"); idx > 0 {
-			suffix := ref.Name[idx+1:]
-			if len(suffix) >= 6 && len(suffix) <= 10 && isHexOrAlnum(suffix) {
-				return "Deployment", ref.Name[:idx]
-			}
-		}
-	}
-	return ref.Kind, ref.Name
-}
-
 func deriveShortName(podName, ownerKind, ownerName string) string {
 	if ownerName != "" && ownerKind != "Node" {
 		return ownerName
@@ -497,15 +544,6 @@ func deriveShortName(podName, ownerKind, ownerName string) string {
 		return strings.Join(parts[:len(parts)-1], "-")
 	}
 	return podName
-}
-
-func isHexOrAlnum(s string) bool {
-	for _, r := range s {
-		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'z')) {
-			return false
-		}
-	}
-	return true
 }
 
 func extractNodeRoles(labels map[string]string) []string {

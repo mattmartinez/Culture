@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { describeLink } from "../static/link.js";
+import { Link, describeLink } from "../static/link.js";
 
 const now = Date.parse("2026-12-24T09:00:00Z");
 const fresh = { now, receivedAt: now - 3000, dataAt: now - 3000, refreshMs: 5000, droppedAt: 0, problem: "" };
@@ -39,4 +39,31 @@ test("a cluster that never answered is not called live", () => {
 	const never = { ...fresh, receivedAt: 0, dataAt: 0 };
 	assert.deepEqual(describeLink(never), { state: "connecting", label: "Connecting", note: "" });
 	assert.equal(describeLink({ ...never, problem: "no route to host" }).note, "Can't read the cluster. no route to host.");
+});
+
+test("a cluster that stays down never looks live between two attempts", (t) => {
+	let source;
+	globalThis.EventSource = class extends EventTarget {
+		constructor() {
+			super();
+			source = this;
+		}
+		say(type, data) {
+			this.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(data) }));
+		}
+	};
+	t.after(() => delete globalThis.EventSource);
+
+	const snapshots = [];
+	const states = [];
+	const link = new Link({ onSnapshot: (snap) => snapshots.push(snap.updatedAt), onChange: () => states.push(link.describe().state) });
+	link.open("/api/stream");
+	source.say("snapshot", { updatedAt: "2026-12-24T09:00:00Z" });
+	for (const ageSec of [5, 15, 25]) {
+		source.say("snapshot", { updatedAt: "2026-12-24T09:00:00Z" });
+		source.say("problem", { error: "connection refused", ageSec });
+	}
+	source.say("snapshot", { updatedAt: "2026-12-24T09:00:35Z" });
+	assert.deepEqual(states, ["live", "stale", "stale", "stale", "live"]);
+	assert.deepEqual(snapshots, ["2026-12-24T09:00:00Z", "2026-12-24T09:00:35Z"]);
 });
