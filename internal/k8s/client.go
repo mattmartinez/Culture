@@ -1,12 +1,16 @@
 package k8s
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/url"
+	"os"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,16 +26,16 @@ type Client struct {
 	Kubeconfig string
 	KubectlBin string
 
-	mu          sync.RWMutex
-	clusterByID map[string]string
+	mu      sync.Mutex
+	proxies map[string]*proxy
 }
 
 // NewClient constructs a Kubernetes client using the given kubeconfig path.
 func NewClient(kubeconfig string) *Client {
 	return &Client{
-		Kubeconfig:  kubeconfig,
-		KubectlBin:  "kubectl",
-		clusterByID: make(map[string]string),
+		Kubeconfig: kubeconfig,
+		KubectlBin: "kubectl",
+		proxies:    make(map[string]*proxy),
 	}
 }
 
@@ -43,6 +47,12 @@ type kubeConfigView struct {
 			Cluster string `json:"cluster"`
 		} `json:"context"`
 	} `json:"contexts"`
+	Clusters []struct {
+		Name    string `json:"name"`
+		Cluster struct {
+			Server string `json:"server"`
+		} `json:"cluster"`
+	} `json:"clusters"`
 }
 
 type kubeEventList struct {
@@ -57,7 +67,7 @@ type kubeEventList struct {
 	} `json:"items"`
 }
 
-// ListContexts discovers configured kubeconfig contexts.
+// ListContexts discovers configured kubeconfig contexts. It fails when there are none.
 func (c *Client) ListContexts(ctx context.Context) ([]model.ContextInfo, error) {
 	out, err := c.run(ctx, "", "config", "view", "-o", "json")
 	if err != nil {
@@ -67,106 +77,59 @@ func (c *Client) ListContexts(ctx context.Context) ([]model.ContextInfo, error) 
 	if err := json.Unmarshal(out, &cfg); err != nil {
 		return nil, fmt.Errorf("parse kubeconfig json: %w", err)
 	}
-	contexts := make([]model.ContextInfo, 0, len(cfg.Contexts))
-	for _, entry := range cfg.Contexts {
-		label := shortContextLabel(entry.Name)
-		cluster := entry.Context.Cluster
-		if cluster == "" {
-			cluster = entry.Name
-		}
+	if len(cfg.Contexts) == 0 {
+		return nil, fmt.Errorf("no clusters found in %s", firstNonEmpty(c.Kubeconfig, os.Getenv("KUBECONFIG"), "~/.kube/config"))
+	}
+	return cfg.contexts(), nil
+}
+
+// contexts gives every context a short label. Two contexts that would share one keep their full names.
+func (v kubeConfigView) contexts() []model.ContextInfo {
+	servers := make(map[string]string, len(v.Clusters))
+	for _, entry := range v.Clusters {
+		servers[entry.Name] = entry.Cluster.Server
+	}
+	contexts := make([]model.ContextInfo, 0, len(v.Contexts))
+	uses := make(map[string]int)
+	for _, entry := range v.Contexts {
+		label := shortName(entry.Name)
+		uses[label]++
 		contexts = append(contexts, model.ContextInfo{
 			ID:      entry.Name,
 			Label:   label,
-			Cluster: cluster,
-			Current: entry.Name == cfg.CurrentContext,
+			Cluster: shortName(firstNonEmpty(entry.Context.Cluster, entry.Name)),
+			Server:  servers[entry.Context.Cluster],
+			Current: entry.Name == v.CurrentContext,
 		})
 	}
-	c.mu.Lock()
-	for _, entry := range contexts {
-		c.clusterByID[entry.ID] = entry.Cluster
+	for i := range contexts {
+		if uses[contexts[i].Label] > 1 {
+			contexts[i].Label = contexts[i].ID
+		}
 	}
-	c.mu.Unlock()
-	return contexts, nil
+	return contexts
 }
 
-// FetchSnapshot loads nodes, pods, optional metrics, and topology objects for one context in parallel.
-func (c *Client) FetchSnapshot(ctx context.Context, contextID string) (*model.ClusterSnapshot, error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+// lend shares the proxy that follows a cluster with single reads. A nil proxy ends that.
+func (c *Client) lend(contextID string, p *proxy) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.proxies[contextID] = p
+}
 
-	var (
-		wg             sync.WaitGroup
-		nodesRaw       []byte
-		podsRaw        []byte
-		nodeMetricsRaw []byte
-		podMetricsRaw  []byte
-		extras         SnapshotExtras
-		nodesErr       error
-		podsErr        error
-	)
-
-	wg.Add(8)
-	go func() {
-		defer wg.Done()
-		nodesRaw, nodesErr = c.run(ctx, contextID, "get", "nodes", "-o", "json")
-	}()
-	go func() {
-		defer wg.Done()
-		podsRaw, podsErr = c.run(ctx, contextID, "get", "pods", "-A", "-o", "json")
-	}()
-	go func() {
-		defer wg.Done()
-		if raw, err := c.run(ctx, contextID, "get", "--raw", "/apis/metrics.k8s.io/v1beta1/nodes"); err == nil {
-			nodeMetricsRaw = raw
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		if raw, err := c.run(ctx, contextID, "get", "--raw", "/apis/metrics.k8s.io/v1beta1/pods"); err == nil {
-			podMetricsRaw = raw
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		if raw, err := c.run(ctx, contextID, "get", "services", "-A", "-o", "json"); err == nil {
-			extras.ServicesRaw = raw
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		if raw, err := c.run(ctx, contextID, "get", "ingresses.networking.k8s.io", "-A", "-o", "json"); err == nil {
-			extras.IngressesRaw = raw
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		if raw, err := c.run(ctx, contextID, "get", "pvc", "-A", "-o", "json"); err == nil {
-			extras.PVCsRaw = raw
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		if raw, err := c.run(ctx, contextID, "get", "certificates.cert-manager.io", "-A", "-o", "json"); err == nil {
-			extras.CertificatesRaw = raw
-		}
-	}()
-	wg.Wait()
-
-	if nodesErr != nil {
-		return nil, fmt.Errorf("fetch nodes: %w", nodesErr)
+// borrow returns the proxy that follows a cluster, or starts one that lasts until the caller is done.
+func (c *Client) borrow(ctx context.Context, contextID string) (p *proxy, done func(), err error) {
+	c.mu.Lock()
+	p = c.proxies[contextID]
+	c.mu.Unlock()
+	if p != nil {
+		return p, func() {}, nil
 	}
-	if podsErr != nil {
-		return nil, fmt.Errorf("fetch pods: %w", podsErr)
+	p, err = c.startProxy(ctx, contextID)
+	if err != nil {
+		return nil, nil, err
 	}
-
-	c.mu.RLock()
-	clusterName := c.clusterByID[contextID]
-	c.mu.RUnlock()
-	if clusterName == "" {
-		clusterName = contextID
-	}
-
-	return BuildSnapshotWithExtras(contextID, clusterName, nodesRaw, podsRaw, nodeMetricsRaw, podMetricsRaw, extras)
+	return p, p.close, nil
 }
 
 // FetchEvents returns recent Kubernetes events for a specific pod or node.
@@ -174,25 +137,22 @@ func (c *Client) FetchEvents(ctx context.Context, contextID, namespace, kind, na
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	selector := fmt.Sprintf("involvedObject.name=%s", name)
-	if kind != "" {
-		selector += fmt.Sprintf(",involvedObject.kind=%s", kind)
-	}
-	args := []string{"get", "events", "--field-selector", selector, "-o", "json"}
-	if namespace != "" && kind != "Node" {
-		args = append([]string{"-n", namespace}, args...)
-	} else {
-		args = append(args, "-A")
-	}
-
-	raw, err := c.run(ctx, contextID, args...)
+	p, done, err := c.borrow(ctx, contextID)
 	if err != nil {
 		return nil, err
 	}
-
+	defer done()
+	selector := "involvedObject.name=" + name
+	if kind != "" {
+		selector += ",involvedObject.kind=" + kind
+	}
+	path := "/api/v1/events"
+	if namespace != "" && kind != "Node" {
+		path = "/api/v1/namespaces/" + namespace + "/events"
+	}
 	var list kubeEventList
-	if err := json.Unmarshal(raw, &list); err != nil {
-		return nil, fmt.Errorf("parse events json: %w", err)
+	if err := p.read(ctx, path, url.Values{"fieldSelector": {selector}}, &list); err != nil {
+		return nil, err
 	}
 
 	now := time.Now().UTC()
@@ -214,7 +174,7 @@ func (c *Client) FetchEvents(ctx context.Context, contextID, namespace, kind, na
 			Reason:  ev.Reason,
 			Message: ev.Message,
 			Count:   count,
-			AgeSec:  parseAgeSec(ts, now),
+			AgeSec:  secondsSince(parseTime(ts), now),
 		})
 	}
 	sort.SliceStable(events, func(i, j int) bool {
@@ -226,87 +186,80 @@ func (c *Client) FetchEvents(ctx context.Context, contextID, namespace, kind, na
 	return events, nil
 }
 
-// FetchLogs returns the last tailLines of logs for one pod container.
-func (c *Client) FetchLogs(ctx context.Context, contextID, namespace, pod, container string, tailLines int) ([]string, error) {
+func secondsSince(t, now time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return max(0, int64(now.Sub(t).Seconds()))
+}
+
+const (
+	logLines = 2000
+	// Kubernetes counts lines only from the end of a log, so the start is limited in bytes.
+	logStartBytes = 400_000
+)
+
+// FetchLogs reads the first or the last lines of one container run.
+func (c *Client) FetchLogs(ctx context.Context, contextID string, q model.LogQuery) (*model.LogPart, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	if tailLines <= 0 || tailLines > 200 {
-		tailLines = 60
-	}
-	args := []string{"logs", "-n", namespace, pod, "--tail", strconv.Itoa(tailLines)}
-	if container != "" {
-		args = append(args, "-c", container)
-	}
-
-	raw, err := c.run(ctx, contextID, args...)
+	p, done, err := c.borrow(ctx, contextID)
 	if err != nil {
 		return nil, err
 	}
-	trimmed := strings.TrimRight(string(raw), "\n")
-	if trimmed == "" {
-		return []string{}, nil
+	defer done()
+	query := url.Values{"timestamps": {"true"}, "previous": {strconv.FormatBool(q.Earlier)}}
+	if q.Container != "" {
+		query.Set("container", q.Container)
 	}
-	return strings.Split(trimmed, "\n"), nil
+	if q.FromStart {
+		query.Set("limitBytes", strconv.Itoa(logStartBytes))
+	} else {
+		query.Set("tailLines", strconv.Itoa(logLines))
+	}
+	body, err := p.open(ctx, "/api/v1/namespaces/"+q.Namespace+"/pods/"+q.Pod+"/log", query)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = body.Close() }()
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		return nil, fmt.Errorf("read the log: %w", err)
+	}
+	return parseLogPart(string(raw), q.FromStart), nil
 }
 
-// WatchChanges streams pod and node watch events and calls onChange whenever the cluster mutates.
-// It returns when ctx is cancelled.
-func (c *Client) WatchChanges(ctx context.Context, contextID string, onChange func()) {
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		c.watchResource(ctx, contextID, []string{"get", "pods", "-A", "--watch-only", "-o", "name"}, onChange)
-	}()
-	go func() {
-		defer wg.Done()
-		c.watchResource(ctx, contextID, []string{"get", "nodes", "--watch-only", "-o", "name"}, onChange)
-	}()
-	wg.Wait()
+func parseLogPart(raw string, fromStart bool) *model.LogPart {
+	part := &model.LogPart{Lines: []model.LogLine{}}
+	if fromStart && len(raw) >= logStartBytes {
+		part.Cut = true
+		raw = raw[:strings.LastIndexByte(raw, '\n')+1]
+	}
+	for line := range strings.Lines(raw) {
+		if len(part.Lines) == logLines {
+			part.Cut = true
+			break
+		}
+		part.Lines = append(part.Lines, parseLogLine(strings.TrimRight(line, "\r\n")))
+	}
+	if !fromStart && len(part.Lines) == logLines {
+		part.Cut = true
+	}
+	return part
 }
 
-func (c *Client) watchResource(ctx context.Context, contextID string, baseArgs []string, onChange func()) {
-	backoff := time.Second
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		args := c.buildArgs(contextID, baseArgs...)
-		cmd := exec.CommandContext(ctx, c.KubectlBin, args...)
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(backoff):
-				continue
-			}
-		}
-		if err := cmd.Start(); err != nil {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(backoff):
-				continue
-			}
-		}
+var terminalCode = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
 
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			onChange()
-		}
-		_ = cmd.Wait()
-
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(backoff):
-			if backoff < 10*time.Second {
-				backoff *= 2
-			}
-		}
+// parseLogLine splits off the time that Kubernetes puts before each line. Its own notes have none.
+func parseLogLine(line string) model.LogLine {
+	line = terminalCode.ReplaceAllString(line, "")
+	stamp, text, _ := strings.Cut(line, " ")
+	at, err := time.Parse(time.RFC3339Nano, stamp)
+	if err != nil {
+		return model.LogLine{Text: line}
 	}
+	return model.LogLine{At: at, Text: text}
 }
 
 func (c *Client) run(ctx context.Context, contextID string, extra ...string) ([]byte, error) {
@@ -316,11 +269,10 @@ func (c *Client) run(ctx context.Context, contextID string, extra ...string) ([]
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = err.Error()
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return nil, errors.New(msg)
 		}
-		return nil, fmt.Errorf("%s", msg)
+		return nil, c.explainStart(err)
 	}
 	return stdout.Bytes(), nil
 }
@@ -337,18 +289,13 @@ func (c *Client) buildArgs(contextID string, extra ...string) []string {
 	return args
 }
 
-func shortContextLabel(name string) string {
+// shortName finds the cluster's own name in the long names that EKS and GKE write to a kubeconfig.
+func shortName(name string) string {
 	if idx := strings.LastIndex(name, "/"); idx >= 0 && idx+1 < len(name) {
-		name = name[idx+1:]
+		return name[idx+1:]
 	}
-	if strings.HasPrefix(name, "gke_") {
-		parts := strings.Split(name, "_")
-		if len(parts) >= 4 {
-			name = parts[len(parts)-1]
-		}
-	}
-	if len(name) > 16 {
-		return name[:15] + "…"
+	if parts := strings.SplitN(name, "_", 4); len(parts) == 4 && parts[0] == "gke" {
+		return parts[3]
 	}
 	return name
 }

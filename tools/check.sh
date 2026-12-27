@@ -14,6 +14,8 @@ go build -o /dev/null .
 echo "==> node --check"
 # node checks only the first file it is given.
 for f in web/static/*.js; do node --check "$f"; done
+echo "==> node --test"
+node --test web/test/*.test.mjs
 echo "==> deadcode"
 # deadcode needs a newer Go than Culture does. It exits 0 even when it finds something.
 found=$(GOTOOLCHAIN=auto go run golang.org/x/tools/cmd/deadcode@v0.54.0 -test ./...)

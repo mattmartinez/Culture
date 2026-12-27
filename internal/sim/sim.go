@@ -119,13 +119,12 @@ func Snapshot(id string) (*model.ClusterSnapshot, error) {
 	}
 
 	spec := scenes[index]
+	now := time.Now().UTC()
 	rng := &lcg{seed: uint32(312 + index*123)}
 	aux := &lcg{seed: uint32(9001 + index*277)}
 	eksSuffixes := []int{17, 26, 54, 32, 71, 48, 83}
 
 	nodes := make([]model.NodeInfo, 0, len(spec.counts))
-	totalPods := 0
-	totalReady := 0
 	issue := 0
 
 	for i, count := range spec.counts {
@@ -139,7 +138,6 @@ func Snapshot(id string) (*model.ClusterSnapshot, error) {
 		load := int(math.Floor(28 + rng.next()*60))
 		mem := int(math.Floor(30 + rng.next()*57))
 		nodePods := make([]model.PodInfo, 0, count)
-		readyOnNode := 0
 
 		var reqCPU, reqMem int64
 		for j := 0; j < count; j++ {
@@ -164,9 +162,12 @@ func Snapshot(id string) (*model.ClusterSnapshot, error) {
 			_ = rng.next() // tilt
 			_ = rng.next() // tone
 
+			recovered := i == 0 && j == count-1
 			restarts := 0
 			if bad {
 				restarts = int(math.Floor(5 + rng.next()*12))
+			} else if recovered {
+				restarts = 1
 			}
 
 			memMiB := int64(math.Round(32 + vr*208))
@@ -183,14 +184,13 @@ func Snapshot(id string) (*model.ClusterSnapshot, error) {
 				if issue%2 == 0 {
 					lastExit = "OOMKilled"
 				} else {
-					lastExit = "Error"
+					lastExit = "Exit 1"
 				}
 				issue++
 			} else if boot {
 				mode = model.PodModeStarting
 				status = "ContainerCreating"
 			} else {
-				readyOnNode++
 				c := cpuVal
 				m := memBytes
 				cpuPtr = &c
@@ -247,9 +247,34 @@ func Snapshot(id string) (*model.ClusterSnapshot, error) {
 				})
 			}
 
-			ageSec := int64(3600 * (6 + int(aux.next()*240)))
+			age := time.Duration(6+int(aux.next()*240)) * time.Hour
 			if boot {
-				ageSec = 42
+				age = 42 * time.Second
+			}
+			container := model.ContainerInfo{
+				Name:            appName,
+				Image:           fmt.Sprintf("registry.internal/%s:v2.%d.0", appName, 4+(j%5)),
+				Ready:           mode == model.PodModeReady,
+				State:           status,
+				Restarts:        restarts,
+				Ports:           []int{8080},
+				CPURequestMilli: &cpuReq,
+				CPULimitMilli:   &cpuLim,
+				MemRequestBytes: &memReq,
+				MemLimitBytes:   &memLim,
+			}
+			var lastRestartAt time.Time
+			switch {
+			case bad:
+				lastRestartAt = now.Add(-94 * time.Second)
+				container.LastRun = crash(lastExit, lastRestartAt.Add(-crashingRun), lastRestartAt)
+			case recovered:
+				lastExit = "OOMKilled"
+				lastRestartAt = now.Add(-steadyRun)
+				container.State, container.StartedAt = "Running", lastRestartAt
+				container.EarlierRun = crash(lastExit, lastRestartAt.Add(-steadyRun), lastRestartAt)
+			case !boot:
+				container.State, container.StartedAt = "Running", now.Add(-age)
 			}
 
 			var cpuHist, memHist []int64
@@ -279,7 +304,8 @@ func Snapshot(id string) (*model.ClusterSnapshot, error) {
 				MemRequestBytes: &memReq,
 				MemLimitBytes:   &memLim,
 				Restarts:        restarts,
-				AgeSec:          ageSec,
+				LastRestartAt:   lastRestartAt,
+				CreatedAt:       now.Add(-age),
 				PodIP:           fmt.Sprintf("10.42.%d.%d", i+1, j+2),
 				OwnerKind:       "Deployment",
 				OwnerName:       appName,
@@ -289,30 +315,14 @@ func Snapshot(id string) (*model.ClusterSnapshot, error) {
 				HasIngress:      hasIng,
 				HasLoadBalancer: hasLB,
 				HasStorage:      hasStorage,
-				Containers: []model.ContainerInfo{
-					{
-						Name:            appName,
-						Image:           fmt.Sprintf("registry.internal/%s:v2.%d.0", appName, 4+(j%5)),
-						Ready:           readyC == 1,
-						State:           status,
-						Restarts:        restarts,
-						Ports:           []int{8080},
-						CPURequestMilli: &cpuReq,
-						CPULimitMilli:   &cpuLim,
-						MemRequestBytes: &memReq,
-						MemLimitBytes:   &memLim,
-					},
-				},
-				Volumes:    vols,
-				Services:   svcs,
-				Ingresses:  ings,
-				CPUHistory: cpuHist,
-				MemHistory: memHist,
+				Containers:      []model.ContainerInfo{container},
+				Volumes:         vols,
+				Services:        svcs,
+				Ingresses:       ings,
+				CPUHistory:      cpuHist,
+				MemHistory:      memHist,
 			})
 		}
-
-		totalPods += len(nodePods)
-		totalReady += readyOnNode
 
 		l := load
 		m := mem
@@ -327,7 +337,7 @@ func Snapshot(id string) (*model.ClusterSnapshot, error) {
 			Status:         "Ready",
 			KubeletVersion: "v1.32.2+" + spec.id,
 			Roles:          []string{"worker"},
-			AgeSec:         int64(86400 * (35 + i*7)),
+			CreatedAt:      now.AddDate(0, 0, -(35 + i*7)),
 			CPUPercent:     &l,
 			MemPercent:     &m,
 			AllocCPUMilli:  &allocCPU,
@@ -336,39 +346,39 @@ func Snapshot(id string) (*model.ClusterSnapshot, error) {
 			UsedMemBytes:   &usedMem,
 			ReqCPUMilli:    reqCPU,
 			ReqMemBytes:    reqMem,
-			PodsReady:      readyOnNode,
-			PodsTotal:      len(nodePods),
-			CPUHistory:     makeSpark(int64(load), 24, 0.1, aux),
-			MemHistory:     makeSpark(int64(mem), 24, 0.05, aux),
+			CPUHistory:     makeSpark(usedCPU, 24, 0.1, aux),
+			MemHistory:     makeSpark(usedMem, 24, 0.05, aux),
 			Pods:           nodePods,
 		})
 	}
 
-	edges := buildSimEdges(nodes)
-
-	return &model.ClusterSnapshot{
-		Source:        "simulation",
-		ContextID:     spec.id,
-		ClusterName:   spec.cluster,
-		Distro:        spec.label,
-		NodeCount:     len(nodes),
-		PodsReady:     totalReady,
-		PodsTotal:     totalPods,
-		NotReadyCount: totalPods - totalReady,
-		MetricsReady:  true,
-		UpdatedAt:     time.Now().UTC(),
-		Nodes:         nodes,
-		Edges:         edges,
-	}, nil
+	snap := &model.ClusterSnapshot{
+		Source:       "simulation",
+		ContextID:    spec.id,
+		ClusterName:  spec.cluster,
+		Distro:       spec.label,
+		NodeCount:    len(nodes),
+		MetricsReady: true,
+		UpdatedAt:    now,
+		Nodes:        nodes,
+		Edges:        buildSimEdges(nodes),
+	}
+	addWorkloads(snap)
+	return snap, nil
 }
 
-// Events returns realistic synthetic events for a simulated pod or node.
+// Events returns realistic synthetic events for a simulated pod, node, or workload.
 func Events(kind, name string) []model.EventInfo {
 	lower := strings.ToLower(name)
-	if kind == "Node" {
+	switch kind {
+	case "Node":
 		return []model.EventInfo{
 			{Type: "Normal", Reason: "NodeReady", Message: "kubelet is posting ready status", Count: 1, AgeSec: 7200},
 		}
+	case "CronJob":
+		return scheduledJobEvents(name)
+	case "DaemonSet", "ReplicaSet":
+		return refusalEvents(name)
 	}
 	if strings.HasPrefix(lower, "checkout-b6a48") || strings.Contains(lower, "b6a") {
 		return []model.EventInfo{
@@ -380,28 +390,6 @@ func Events(kind, name string) []model.EventInfo {
 	return []model.EventInfo{
 		{Type: "Normal", Reason: "Started", Message: "Started container in pod " + name, Count: 1, AgeSec: 1840},
 		{Type: "Normal", Reason: "Created", Message: "Created container for " + name, Count: 1, AgeSec: 1845},
-	}
-}
-
-// Logs returns realistic synthetic container log lines for simulation mode.
-func Logs(pod, container string) []string {
-	c := container
-	if c == "" {
-		c = pod
-	}
-	if strings.Contains(pod, "b6a48") {
-		return []string{
-			"2026-12-23T23:08:11Z info  checkout: listening on :8080",
-			"2026-12-23T23:08:14Z info  checkout: connected to redis.cache.svc:6379",
-			"2026-12-23T23:08:19Z warn  checkout: batch invoice buffer grew to 214 MiB",
-			"2026-12-23T23:08:21Z error checkout: memory pressure near cgroup limit (256 MiB)",
-			"2026-12-23T23:08:22Z fatal runtime: out of memory (exit 137 OOMKilled)",
-		}
-	}
-	return []string{
-		fmt.Sprintf("2026-12-23T23:05:01Z info  %s: server ready on :8080", c),
-		fmt.Sprintf("2026-12-23T23:06:30Z info  %s: health check ok latency=1.4ms", c),
-		fmt.Sprintf("2026-12-23T23:08:00Z info  %s: handled 412 requests err=0", c),
 	}
 }
 
@@ -428,7 +416,6 @@ func buildSimEdges(nodes []model.NodeInfo) []model.TopologyEdge {
 				continue
 			}
 			edges = append(edges, model.TopologyEdge{
-				ID:        fmt.Sprintf("sim-e:%d", len(edges)),
 				FromPodID: src.ID,
 				ToPodID:   dst.ID,
 				Kind:      kind,
